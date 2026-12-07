@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import threading
 import time
 
 import httpx
@@ -134,13 +135,24 @@ def test_health_ok_reports_capability_and_projects(api):
 
 @pytest.fixture(autouse=True)
 def _reset_count_cache():
+    _drain_counts()
     api_v1._count_cache.clear()
     yield
+    _drain_counts()
     api_v1._count_cache.clear()
 
 
-def test_health_ok_carries_memory_count_cached(api):
-    """Item 446: memory_count is the live total, cached ~60 s per store, absent when it cannot be counted."""
+def _drain_counts(timeout=5.0):
+    """Wait for any background count refresh to end (tests only)."""
+    for t in list(api_v1._count_inflight.values()):
+        t.join(timeout)
+
+
+def test_health_ok_carries_memory_count_after_the_background_count(api):
+    """Item 446: the cold poll answers without the field and starts ONE count; the next carries it."""
+    r = api.get("/api/v1/memora/health", headers=AUTH)
+    assert r.status_code == 200 and r.json()["status"] == "ok" and "memory_count" not in r.json()
+    _drain_counts()
     r = api.get("/api/v1/memora/health", headers=AUTH)
     assert r.status_code == 200 and r.json()["memory_count"] == 0
     conn = _connect_store()
@@ -148,19 +160,76 @@ def test_health_ok_carries_memory_count_cached(api):
     conn.close()
     # within the TTL the cached total is served: no COUNT per poll
     assert api.get("/api/v1/memora/health", headers=AUTH).json()["memory_count"] == 0
-    api_v1._count_cache.clear()
+    # expired: the old total is still shown while ONE refresh runs, then the new total
+    api_v1._count_cache["memora"] = (time.monotonic() - api_v1._COUNT_TTL_S - 1, 0)
+    assert api.get("/api/v1/memora/health", headers=AUTH).json()["memory_count"] == 0
+    _drain_counts()
     assert api.get("/api/v1/memora/health", headers=AUTH).json()["memory_count"] == 5
-    # expiry
-    api_v1._count_cache["memora"] = (api_v1._count_cache["memora"][0] - api_v1._COUNT_TTL_S - 1, 99)
-    assert api.get("/api/v1/memora/health", headers=AUTH).json()["memory_count"] == 5
+    # too old: dropped, never shown stale
+    api_v1._count_cache["memora"] = (time.monotonic() - api_v1._COUNT_MAX_AGE_S - 1, 99)
+    assert "memory_count" not in api.get("/api/v1/memora/health", headers=AUTH).json()
+    _drain_counts()
 
 
-def test_health_omits_memory_count_when_uncountable(api, monkeypatch):
+def test_import_pending_rows_are_not_counted(api):
+    conn = _connect_store()
+    _seed(conn)
+    conn.close()
+    assert api_v1._count_store("memora") == 5
+    conn = _connect_store()
+    row = conn.execute("SELECT id FROM memories ORDER BY id LIMIT 1").fetchone()
+    conn.execute("UPDATE memories SET metadata = ? WHERE id = ?", (json.dumps({"import_attempt": "x"}), row[0]))
+    conn.commit()
+    conn.close()
+    # an import-pending row is not a memory yet: the same predicate as memory_stats total_memories
+    assert api_v1._count_store("memora") == 4
+    assert storage.get_statistics(_connect_store())["total_memories"] == 4
+
+
+def test_uncountable_store_has_no_count_and_health_still_ok(api, monkeypatch):
+    # a store that does not exist locally: _count_store says None (a read never creates it)
+    assert api_v1._count_store("nosuchstore") is None
+    # a locked or broken store: the optional field is simply absent
     def boom(*a, **k):
         raise RuntimeError("no")
     monkeypatch.setattr(storage, "connect_without_schema", boom)
     r = api.get("/api/v1/memora/health", headers=AUTH)
+    _drain_counts()
+    r = api.get("/api/v1/memora/health", headers=AUTH)
     assert r.status_code == 200 and "memory_count" not in r.json() and r.json()["status"] == "ok"
+
+
+def test_simultaneous_cold_polls_start_one_count_and_a_blocked_count_never_blocks_health(api, monkeypatch):
+    """A busy store whose COUNT blocks: health still answers promptly, and many polls launch ONE refresh."""
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def blocked(store):
+        calls.append(store)
+        started.set()
+        release.wait(10)
+        return 7
+
+    monkeypatch.setattr(api_v1, "_count_store", blocked)
+    t0 = time.monotonic()
+    results = []
+
+    def poll():
+        results.append(api.get("/api/v1/memora/health", headers=AUTH))
+
+    threads = [threading.Thread(target=poll) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert time.monotonic() - t0 < 5 and len(results) == 8
+    assert all(r.status_code == 200 and r.json()["status"] == "ok" and "memory_count" not in r.json() for r in results)
+    assert started.wait(5) and len(calls) == 1          # single flight
+    release.set()
+    _drain_counts()
+    assert api.get("/api/v1/memora/health", headers=AUTH).json()["memory_count"] == 7
+    assert len(calls) == 1
 
 
 def test_health_503_for_a_failing_probe(tmp_path, monkeypatch, api):

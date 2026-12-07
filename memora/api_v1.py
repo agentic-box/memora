@@ -557,28 +557,23 @@ def _health_body(state: ApiState, store: str, status: str) -> Dict[str, Any]:
 
 
 _COUNT_TTL_S = 60.0
-_count_cache: Dict[str, Tuple[float, int]] = {}
+_COUNT_MAX_AGE_S = 5 * _COUNT_TTL_S   # a count older than this is dropped from the body rather than shown stale
+_count_cache: Dict[str, Tuple[float, int]] = {}     # store -> (monotonic time counted, total)
+_count_inflight: Dict[str, threading.Thread] = {}   # store -> the one running refresh (single flight)
 _count_lock = threading.Lock()
 
 
-def run_count(store: str) -> Optional[int]:
-    """Total live memories of a store (the memory_stats total_memories), for
-    the health body. Read-only, never creates or sets up a store, cached per
-    store for _COUNT_TTL_S so a poller costs one COUNT a minute. None when it
-    cannot be counted (missing, locked or broken store): the field is then
-    simply absent, never a guess."""
+def _count_store(store: str) -> Optional[int]:
+    """Total live memories of a store (the memory_stats total_memories predicate). Read-only,
+    never creates or sets up a store. None when it cannot be counted (missing, locked or broken
+    store). May block on a busy store: only ever called from a refresh thread, never a request."""
     from . import storage
 
-    now = time.monotonic()
-    with _count_lock:
-        hit = _count_cache.get(store)
-        if hit is not None and now - hit[0] < _COUNT_TTL_S:
-            return hit[1]
     try:
         with _bound_store(store):
             conn = storage.connect_without_schema()
             try:
-                total = int(conn.execute(
+                return int(conn.execute(
                     "SELECT COUNT(*) FROM memories WHERE 1=1" + storage._not_import_pending_sql("metadata")
                 ).fetchone()[0])
             finally:
@@ -586,9 +581,33 @@ def run_count(store: str) -> Optional[int]:
     except Exception:
         logger.debug("api/v1 count failed for store %s", store, exc_info=True)
         return None
+
+
+def _count_refresh(store: str) -> None:
+    total = _count_store(store)
     with _count_lock:
-        _count_cache[store] = (now, total)
-    return total
+        if total is not None:
+            _count_cache[store] = (time.monotonic(), total)
+        _count_inflight.pop(store, None)
+
+
+def cached_count(store: str) -> Optional[int]:
+    """The store's cached total for the health body; NEVER waits on the store. A missing or older
+    than _COUNT_TTL_S entry starts ONE background refresh per store (single flight, so simultaneous
+    health polls and a busy store cost one COUNT, not one per request, and a stuck COUNT holds
+    only its own thread). The previous total is shown until _COUNT_MAX_AGE_S, then dropped: the
+    field is absent rather than wrong, and the health verdict is unaffected either way."""
+    now = time.monotonic()
+    with _count_lock:
+        hit = _count_cache.get(store)
+        fresh = hit is not None and now - hit[0] < _COUNT_TTL_S
+        if not fresh and store not in _count_inflight:
+            t = threading.Thread(target=_count_refresh, args=(store,), name=f"memora-count-{store}", daemon=True)
+            _count_inflight[store] = t
+            t.start()
+        if hit is not None and now - hit[0] < _COUNT_MAX_AGE_S:
+            return hit[1]
+    return None
 
 
 def register_api_routes(mcp: Any, *, bind_host: str, env: Optional[Mapping[str, str]] = None) -> bool:
@@ -645,7 +664,7 @@ def register_api_routes(mcp: Any, *, bind_host: str, env: Optional[Mapping[str, 
         if entry is not None and entry.get("status") == "ok" and not payload.get("too_stale"):
             body = _health_body(state, store, "ok")
             # Item 446: the token-gated count (clmux's sidebar MEMORY row); absent when it cannot be counted
-            count = await asyncio.to_thread(run_count, store)
+            count = cached_count(store)
             if count is not None:
                 body["memory_count"] = count
             return _json(body)
