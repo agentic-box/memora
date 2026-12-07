@@ -558,20 +558,28 @@ def _health_body(state: ApiState, store: str, status: str) -> Dict[str, Any]:
 
 _COUNT_TTL_S = 60.0
 _COUNT_MAX_AGE_S = 5 * _COUNT_TTL_S   # a count older than this is dropped from the body rather than shown stale
-_count_cache: Dict[str, Tuple[float, int]] = {}     # store -> (monotonic time counted, total)
+_count_cache: Dict[str, Tuple[float, float, int]] = {}   # store -> (last attempt, last good count, total; -1 = none)
 _count_inflight: Dict[str, threading.Thread] = {}   # store -> the one running refresh (single flight)
 _count_lock = threading.Lock()
 
 
+_COUNT_LOCK_WAIT_S = 5.0
+
+
 def _count_store(store: str) -> Optional[int]:
     """Total live memories of a store (the memory_stats total_memories predicate). Read-only,
-    never creates or sets up a store. None when it cannot be counted (missing, locked or broken
-    store). May block on a busy store: only ever called from a refresh thread, never a request."""
+    never creates or sets up a store. None when it cannot be counted (unknown name, missing,
+    locked or broken store). An unknown name is refused here, never resolved to the default
+    database; the registered legacy store (None registry name) is counted as the legacy backend.
+    The local read lock wait is bounded so a transient lock recovers on the next refresh."""
     from . import storage
 
+    stores, _err = configured_stores()
+    if store not in stores:
+        return None
     try:
         with _bound_store(store):
-            conn = storage.connect_without_schema()
+            conn = storage.connect_without_schema(timeout=_COUNT_LOCK_WAIT_S)
             try:
                 return int(conn.execute(
                     "SELECT COUNT(*) FROM memories WHERE 1=1" + storage._not_import_pending_sql("metadata")
@@ -584,29 +592,45 @@ def _count_store(store: str) -> Optional[int]:
 
 
 def _count_refresh(store: str) -> None:
-    total = _count_store(store)
-    with _count_lock:
-        if total is not None:
-            _count_cache[store] = (time.monotonic(), total)
-        _count_inflight.pop(store, None)
+    """One attempt: the ATTEMPT time is recorded even on failure, so a broken store is retried at most
+    once per _COUNT_TTL_S (the previous total, if any, is kept until it ages out)."""
+    total = None
+    try:
+        total = _count_store(store)
+    finally:
+        with _count_lock:
+            prev = _count_cache.get(store)
+            now = time.monotonic()
+            if total is not None:
+                _count_cache[store] = (now, now, total)
+            elif prev is not None:
+                _count_cache[store] = (now, prev[1], prev[2])    # attempted now; counted time unchanged
+            else:
+                _count_cache[store] = (now, 0.0, -1)             # attempted, nothing known
+            _count_inflight.pop(store, None)
 
 
 def cached_count(store: str) -> Optional[int]:
-    """The store's cached total for the health body; NEVER waits on the store. A missing or older
-    than _COUNT_TTL_S entry starts ONE background refresh per store (single flight, so simultaneous
-    health polls and a busy store cost one COUNT, not one per request, and a stuck COUNT holds
-    only its own thread). The previous total is shown until _COUNT_MAX_AGE_S, then dropped: the
-    field is absent rather than wrong, and the health verdict is unaffected either way."""
+    """The store's cached total for the health body; NEVER waits on the store. When the last
+    ATTEMPT is older than _COUNT_TTL_S (or there was none) ONE background refresh starts per store
+    (single flight): simultaneous polls, a busy store and a broken store each cost one COUNT per
+    minute at most, and a stuck COUNT holds only its own thread. The last good total is shown
+    until it is _COUNT_MAX_AGE_S old, then dropped: the field is absent rather than wrong, and the
+    health verdict is unaffected, including when no thread can be started."""
     now = time.monotonic()
     with _count_lock:
         hit = _count_cache.get(store)
-        fresh = hit is not None and now - hit[0] < _COUNT_TTL_S
-        if not fresh and store not in _count_inflight:
+        attempted_fresh = hit is not None and now - hit[0] < _COUNT_TTL_S
+        if not attempted_fresh and store not in _count_inflight:
             t = threading.Thread(target=_count_refresh, args=(store,), name=f"memora-count-{store}", daemon=True)
             _count_inflight[store] = t
-            t.start()
-        if hit is not None and now - hit[0] < _COUNT_MAX_AGE_S:
-            return hit[1]
+            try:
+                t.start()
+            except Exception:          # e.g. RuntimeError: can't start new thread
+                _count_inflight.pop(store, None)
+                logger.debug("api/v1 count refresh could not start for store %s", store, exc_info=True)
+        if hit is not None and hit[2] >= 0 and now - hit[1] < _COUNT_MAX_AGE_S:
+            return hit[2]
     return None
 
 
