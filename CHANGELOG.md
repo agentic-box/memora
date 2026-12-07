@@ -14,7 +14,7 @@ version, but the GitHub releases page only carries 0.3.2 and 0.3.3, so the
 
 ## 0.5.7.18 — 2026-12-07
 
-- **`/api/v1/health` reports `memory_count` to token holders (Item 446).** The count of the store's memories, for the clmux sidebar MEMORY row. Only an authenticated (token-gated) health call carries it; the field is absent when the store cannot be counted (unknown store name, count failure, not yet computed). The count is cached 60 s per store and refreshed by a single-flight background thread, so a health call never waits on the database (a failed attempt is recorded and the refresh survives a thread start failure). Runtime note: `contracts/memora-api/v1` is byte-identical and does not list the field; clients must treat `memory_count` as optional.
+- **`GET /api/v1/{store}/health` reports `memory_count` to token holders (Item 446).** The total number of memories in the store, for the clmux sidebar MEMORY row. Only an authenticated (token-gated) call carries it. The count is computed off the request path: a single-flight background thread attempts it at most once per 60 s per store, and a health call never waits for it. If an attempt fails, the last successful total is still reported until it is 5 minutes old, then the field is dropped; it is also absent when the store name is unknown or no count has succeeded yet. The existing readiness path of the health route is unchanged. Runtime note: `contracts/memora-api/v1` is byte-identical and does not list the field; clients must treat `memory_count` as optional.
 
 ## 0.5.7.17 — 2026-11-10
 
