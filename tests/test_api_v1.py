@@ -209,13 +209,23 @@ def test_registered_store_with_a_missing_file_has_no_count_and_is_not_created(tm
 
 
 def test_uncountable_store_has_no_count_and_health_still_ok(api, monkeypatch):
-    def boom(*a, **k):
-        raise RuntimeError("no")
-    monkeypatch.setattr(storage, "connect_without_schema", boom)
+    """Only the COUNT's connection fails (it alone passes the bounded lock wait); readiness uses the real one."""
+    real = storage.connect_without_schema
+    attempted = []
+
+    def selective(*a, **k):
+        if k.get("timeout") == api_v1._COUNT_LOCK_WAIT_S:
+            attempted.append(1)
+            raise RuntimeError("count connection refused")
+        return real(*a, **k)
+
+    monkeypatch.setattr(storage, "connect_without_schema", selective)
     r = api.get("/api/v1/memora/health", headers=AUTH)
+    assert r.status_code == 200 and r.json()["status"] == "ok" and "memory_count" not in r.json()
     _drain_counts()
     r = api.get("/api/v1/memora/health", headers=AUTH)
-    assert r.status_code == 200 and "memory_count" not in r.json() and r.json()["status"] == "ok"
+    assert r.status_code == 200 and r.json()["status"] == "ok" and "memory_count" not in r.json()
+    assert len(attempted) == 1       # the count was really attempted (once) and failed
 
 
 def test_failed_counts_are_attempted_once_a_minute_not_per_poll(api, monkeypatch):

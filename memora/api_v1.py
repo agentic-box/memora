@@ -577,18 +577,22 @@ def _count_store(store: str) -> Optional[int]:
     stores, _err = configured_stores()
     if store not in stores:
         return None
+    registry_name = stores[store]      # bound once, from the same validated lookup (None = the legacy backend)
+    token = storage.CURRENT_DB.set(registry_name) if registry_name is not None else None
     try:
-        with _bound_store(store):
-            conn = storage.connect_without_schema(timeout=_COUNT_LOCK_WAIT_S)
-            try:
-                return int(conn.execute(
-                    "SELECT COUNT(*) FROM memories WHERE 1=1" + storage._not_import_pending_sql("metadata")
-                ).fetchone()[0])
-            finally:
-                conn.close()
+        conn = storage.connect_without_schema(timeout=_COUNT_LOCK_WAIT_S)
+        try:
+            return int(conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE 1=1" + storage._not_import_pending_sql("metadata")
+            ).fetchone()[0])
+        finally:
+            conn.close()
     except Exception:
         logger.debug("api/v1 count failed for store %s", store, exc_info=True)
         return None
+    finally:
+        if token is not None:
+            storage.CURRENT_DB.reset(token)
 
 
 def _count_refresh(store: str) -> None:
