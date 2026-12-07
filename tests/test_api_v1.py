@@ -132,6 +132,37 @@ def test_health_ok_reports_capability_and_projects(api):
     assert "reason" not in body and r.headers["cache-control"] == "no-store"
 
 
+@pytest.fixture(autouse=True)
+def _reset_count_cache():
+    api_v1._count_cache.clear()
+    yield
+    api_v1._count_cache.clear()
+
+
+def test_health_ok_carries_memory_count_cached(api):
+    """Item 446: memory_count is the live total, cached ~60 s per store, absent when it cannot be counted."""
+    r = api.get("/api/v1/memora/health", headers=AUTH)
+    assert r.status_code == 200 and r.json()["memory_count"] == 0
+    conn = _connect_store()
+    _seed(conn)
+    conn.close()
+    # within the TTL the cached total is served: no COUNT per poll
+    assert api.get("/api/v1/memora/health", headers=AUTH).json()["memory_count"] == 0
+    api_v1._count_cache.clear()
+    assert api.get("/api/v1/memora/health", headers=AUTH).json()["memory_count"] == 5
+    # expiry
+    api_v1._count_cache["memora"] = (api_v1._count_cache["memora"][0] - api_v1._COUNT_TTL_S - 1, 99)
+    assert api.get("/api/v1/memora/health", headers=AUTH).json()["memory_count"] == 5
+
+
+def test_health_omits_memory_count_when_uncountable(api, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("no")
+    monkeypatch.setattr(storage, "connect_without_schema", boom)
+    r = api.get("/api/v1/memora/health", headers=AUTH)
+    assert r.status_code == 200 and "memory_count" not in r.json() and r.json()["status"] == "ok"
+
+
 def test_health_503_for_a_failing_probe(tmp_path, monkeypatch, api):
     tokens = _write_tokens(tmp_path, {_digest("broken-token"): ["broken"]})
     mcp = FastMCP("api-test-broken")

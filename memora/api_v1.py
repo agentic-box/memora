@@ -556,6 +556,41 @@ def _health_body(state: ApiState, store: str, status: str) -> Dict[str, Any]:
     }
 
 
+_COUNT_TTL_S = 60.0
+_count_cache: Dict[str, Tuple[float, int]] = {}
+_count_lock = threading.Lock()
+
+
+def run_count(store: str) -> Optional[int]:
+    """Total live memories of a store (the memory_stats total_memories), for
+    the health body. Read-only, never creates or sets up a store, cached per
+    store for _COUNT_TTL_S so a poller costs one COUNT a minute. None when it
+    cannot be counted (missing, locked or broken store): the field is then
+    simply absent, never a guess."""
+    from . import storage
+
+    now = time.monotonic()
+    with _count_lock:
+        hit = _count_cache.get(store)
+        if hit is not None and now - hit[0] < _COUNT_TTL_S:
+            return hit[1]
+    try:
+        with _bound_store(store):
+            conn = storage.connect_without_schema()
+            try:
+                total = int(conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE 1=1" + storage._not_import_pending_sql("metadata")
+                ).fetchone()[0])
+            finally:
+                conn.close()
+    except Exception:
+        logger.debug("api/v1 count failed for store %s", store, exc_info=True)
+        return None
+    with _count_lock:
+        _count_cache[store] = (now, total)
+    return total
+
+
 def register_api_routes(mcp: Any, *, bind_host: str, env: Optional[Mapping[str, str]] = None) -> bool:
     """Register /api/v1/{store}/{health,search,absorb}. Returns whether it did.
 
@@ -608,7 +643,12 @@ def register_api_routes(mcp: Any, *, bind_host: str, env: Optional[Mapping[str, 
         payload = await readiness_payload_async(may_refresh=True)
         entry = (payload.get("databases") or {}).get(probe_name)
         if entry is not None and entry.get("status") == "ok" and not payload.get("too_stale"):
-            return _json(_health_body(state, store, "ok"))
+            body = _health_body(state, store, "ok")
+            # Item 446: the token-gated count (clmux's sidebar MEMORY row); absent when it cannot be counted
+            count = await asyncio.to_thread(run_count, store)
+            if count is not None:
+                body["memory_count"] = count
+            return _json(body)
         # /health/db/<store> semantics: 503 when the store is not proven ok.
         # A store whose probe errored is "down"; one not yet proven, or whose
         # proof is too old, is "degraded".
