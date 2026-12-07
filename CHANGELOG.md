@@ -12,6 +12,10 @@ The content was CONCATENATED rather than discarded: git tags exist for every
 version, but the GitHub releases page only carries 0.3.2 and 0.3.3, so the
 0.3.0 and 0.3.1 notes lived nowhere else. Add new releases at the top.
 
+## 0.5.7.18 — 2026-12-07
+
+- **`/api/v1/health` reports `memory_count` to token holders (Item 446).** The count of the store's memories, for the clmux sidebar MEMORY row. Only an authenticated (token-gated) health call carries it; the field is absent when the store cannot be counted (unknown store name, count failure, not yet computed). The count is cached 60 s per store and refreshed by a single-flight background thread, so a health call never waits on the database (a failed attempt is recorded and the refresh survives a thread start failure). Runtime note: `contracts/memora-api/v1` is byte-identical and does not list the field; clients must treat `memory_count` as optional.
+
 ## 0.5.7.17 — 2026-11-10
 
 - **Read-only MCP endpoint `/mcp-read[/<db>]` (Item 267).** Enforces "workers never write memora" in the server, not only in the skill. Same db routing, pre-session guard, process and store as `/mcp/<db>` (one writer, one D1 outbox); on this path `tools/list` returns only `READER_TOOLS` (`memory_semantic_search`, `memory_hybrid_search`, `memory_list_compact`, `memory_get`, `memory_related`, `memory_stats`) and any other `tools/call` is refused with a JSON-RPC error before it runs. A session cannot be reused across `/mcp` and `/mcp-read` (404). `/mcp` is unchanged. Registry deployments only. Switching worker folders to `/mcp-read/<store>` is the operator's change. A guard test requires every registered tool to be a reader tool or listed with a reason.
