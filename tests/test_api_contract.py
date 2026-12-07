@@ -77,6 +77,10 @@ def app_factory(tmp_path, monkeypatch):
 
         monkeypatch.setattr(health, "readiness_payload_async", readiness)
         monkeypatch.setattr(health, "ensure_refresher", lambda: None)
+        # Item 446: health may carry an optional memory_count, which health_response.json (additionalProperties
+        # false, frozen at its tag) does not list. The fixtures replay the contract's own body, so the count is
+        # absent here; its presence and absence are tested in tests/test_api_v1.py.
+        monkeypatch.setattr(api_v1, "cached_count", lambda store: None)
         mcp = FastMCP("contract")
         assert api_v1.register_api_routes(mcp, bind_host="127.0.0.1",
                                           env={"MEMORA_API_TOKENS_FILE": str(tokens)})
