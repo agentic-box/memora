@@ -614,6 +614,15 @@ def _count_refresh(store: str) -> None:
             _count_inflight.pop(store, None)
 
 
+def _wants_count(request: Any) -> bool:
+    """True when the (already authenticated) health request has include=memory_count (comma list, repeatable)."""
+    try:
+        values = request.query_params.getlist("include")
+    except Exception:
+        return False
+    return any(part.strip() == "memory_count" for v in values for part in v.split(","))
+
+
 def cached_count(store: str) -> Optional[int]:
     """The store's cached total for the health body; NEVER waits on the store. When the last
     ATTEMPT is older than _COUNT_TTL_S (or there was none) ONE background refresh starts per store
@@ -691,10 +700,14 @@ def register_api_routes(mcp: Any, *, bind_host: str, env: Optional[Mapping[str, 
         entry = (payload.get("databases") or {}).get(probe_name)
         if entry is not None and entry.get("status") == "ok" and not payload.get("too_stale"):
             body = _health_body(state, store, "ok")
-            # Item 446: the token-gated count (clmux's sidebar MEMORY row); absent when it cannot be counted
-            count = cached_count(store)
-            if count is not None:
-                body["memory_count"] = count
+            # Item 446: the count (clmux's sidebar MEMORY row) is an OPT-IN extension: the frozen v1 health
+            # schema forbids unknown fields, so the default body stays exactly the contract's. Only a request
+            # that asks (?include=memory_count) gets it, and only then is a background count started. Absent
+            # when it cannot be counted.
+            if _wants_count(request):
+                count = cached_count(store)
+                if count is not None:
+                    body["memory_count"] = count
             return _json(body)
         # /health/db/<store> semantics: 503 when the store is not proven ok.
         # A store whose probe errored is "down"; one not yet proven, or whose

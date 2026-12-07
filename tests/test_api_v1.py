@@ -119,6 +119,9 @@ def _connect_store(name="memora"):
         storage.CURRENT_DB.reset(token)
 
 
+COUNT_URL = "/api/v1/memora/health?include=memory_count"
+
+
 # --- health -------------------------------------------------------------------
 
 def test_health_ok_reports_capability_and_projects(api):
@@ -150,26 +153,26 @@ def _drain_counts(timeout=5.0):
 
 def test_health_ok_carries_memory_count_after_the_background_count(api):
     """Item 446: the cold poll answers without the field and starts ONE count; the next carries it."""
-    r = api.get("/api/v1/memora/health", headers=AUTH)
+    r = api.get(COUNT_URL, headers=AUTH)
     assert r.status_code == 200 and r.json()["status"] == "ok" and "memory_count" not in r.json()
     _drain_counts()
-    r = api.get("/api/v1/memora/health", headers=AUTH)
+    r = api.get(COUNT_URL, headers=AUTH)
     assert r.status_code == 200 and r.json()["memory_count"] == 0
     conn = _connect_store()
     _seed(conn)
     conn.close()
     # within the TTL the cached total is served: no COUNT per poll
-    assert api.get("/api/v1/memora/health", headers=AUTH).json()["memory_count"] == 0
+    assert api.get(COUNT_URL, headers=AUTH).json()["memory_count"] == 0
     # expired: the old total is still shown while ONE refresh runs, then the new total
     t = time.monotonic() - api_v1._COUNT_TTL_S - 1
     api_v1._count_cache["memora"] = (t, t, 0)
-    assert api.get("/api/v1/memora/health", headers=AUTH).json()["memory_count"] == 0
+    assert api.get(COUNT_URL, headers=AUTH).json()["memory_count"] == 0
     _drain_counts()
-    assert api.get("/api/v1/memora/health", headers=AUTH).json()["memory_count"] == 5
+    assert api.get(COUNT_URL, headers=AUTH).json()["memory_count"] == 5
     # too old: dropped, never shown stale
     t = time.monotonic() - api_v1._COUNT_MAX_AGE_S - 1
     api_v1._count_cache["memora"] = (t, t, 99)
-    assert "memory_count" not in api.get("/api/v1/memora/health", headers=AUTH).json()
+    assert "memory_count" not in api.get(COUNT_URL, headers=AUTH).json()
     _drain_counts()
 
 
@@ -220,10 +223,10 @@ def test_uncountable_store_has_no_count_and_health_still_ok(api, monkeypatch):
         return real(*a, **k)
 
     monkeypatch.setattr(storage, "connect_without_schema", selective)
-    r = api.get("/api/v1/memora/health", headers=AUTH)
+    r = api.get(COUNT_URL, headers=AUTH)
     assert r.status_code == 200 and r.json()["status"] == "ok" and "memory_count" not in r.json()
     _drain_counts()
-    r = api.get("/api/v1/memora/health", headers=AUTH)
+    r = api.get(COUNT_URL, headers=AUTH)
     assert r.status_code == 200 and r.json()["status"] == "ok" and "memory_count" not in r.json()
     assert len(attempted) == 1       # the count was really attempted (once) and failed
 
@@ -237,14 +240,14 @@ def test_failed_counts_are_attempted_once_a_minute_not_per_poll(api, monkeypatch
 
     monkeypatch.setattr(api_v1, "_count_store", failing)
     for _ in range(5):
-        r = api.get("/api/v1/memora/health", headers=AUTH)
+        r = api.get(COUNT_URL, headers=AUTH)
         assert r.status_code == 200 and "memory_count" not in r.json()
         _drain_counts()
     assert len(calls) == 1
     # after the minute, one more attempt
     t, g, c = api_v1._count_cache["memora"]
     api_v1._count_cache["memora"] = (t - api_v1._COUNT_TTL_S - 1, g, c)
-    api.get("/api/v1/memora/health", headers=AUTH)
+    api.get(COUNT_URL, headers=AUTH)
     _drain_counts()
     assert len(calls) == 2
 
@@ -258,13 +261,13 @@ def test_a_count_thread_that_cannot_start_leaves_health_ok_and_recovers(api, mon
         return real_start(self)
 
     monkeypatch.setattr(threading.Thread, "start", refuse)
-    r = api.get("/api/v1/memora/health", headers=AUTH)
+    r = api.get(COUNT_URL, headers=AUTH)
     assert r.status_code == 200 and r.json()["status"] == "ok" and "memory_count" not in r.json()
     assert "memora" not in api_v1._count_inflight          # no stuck in-flight marker
     monkeypatch.setattr(threading.Thread, "start", real_start)
-    api.get("/api/v1/memora/health", headers=AUTH)          # recovery: the next poll starts the refresh
+    api.get(COUNT_URL, headers=AUTH)          # recovery: the next poll starts the refresh
     _drain_counts()
-    assert api.get("/api/v1/memora/health", headers=AUTH).json()["memory_count"] == 0
+    assert api.get(COUNT_URL, headers=AUTH).json()["memory_count"] == 0
 
 
 def test_simultaneous_cold_polls_start_one_count_and_a_blocked_count_never_blocks_health(api, monkeypatch):
@@ -284,7 +287,7 @@ def test_simultaneous_cold_polls_start_one_count_and_a_blocked_count_never_block
     results = []
 
     def poll():
-        results.append(api.get("/api/v1/memora/health", headers=AUTH))
+        results.append(api.get(COUNT_URL, headers=AUTH))
 
     threads = [threading.Thread(target=poll) for _ in range(8)]
     for t in threads:
@@ -296,7 +299,7 @@ def test_simultaneous_cold_polls_start_one_count_and_a_blocked_count_never_block
     assert started.wait(5) and len(calls) == 1          # single flight
     release.set()
     _drain_counts()
-    assert api.get("/api/v1/memora/health", headers=AUTH).json()["memory_count"] == 7
+    assert api.get(COUNT_URL, headers=AUTH).json()["memory_count"] == 7
     assert len(calls) == 1
 
 
@@ -1251,3 +1254,25 @@ def test_an_unset_tokens_file_is_logged_at_info_not_error(caplog):
         assert api_v1.register_api_routes(object(), bind_host="0.0.0.0", env={}) is False
     rec = [r for r in caplog.records if "MEMORA_API_TOKENS_FILE is unset" in r.getMessage()]
     assert rec and rec[0].levelno == logging.INFO
+
+
+def test_default_health_never_carries_the_count_even_when_warm_and_starts_no_count(api, monkeypatch):
+    """Item 446: the count is opt-in (?include=memory_count); the default body is the frozen v1 shape."""
+    calls = []
+    monkeypatch.setattr(api_v1, "_count_store", lambda store: calls.append(store) or 3)
+    for _ in range(3):
+        r = api.get("/api/v1/memora/health", headers=AUTH)
+        assert r.status_code == 200 and "memory_count" not in r.json()
+    _drain_counts()
+    assert calls == []                                             # no opt-in, no count attempt
+    api.get(COUNT_URL, headers=AUTH)
+    _drain_counts()
+    assert api.get(COUNT_URL, headers=AUTH).json()["memory_count"] == 3     # warm now
+    assert "memory_count" not in api.get("/api/v1/memora/health", headers=AUTH).json()
+    assert "memory_count" not in api.get("/api/v1/memora/health?include=other", headers=AUTH).json()
+    assert api.get("/api/v1/memora/health?include=x,memory_count", headers=AUTH).json()["memory_count"] == 3
+
+
+def test_count_opt_in_still_needs_the_token(api):
+    r = api.get(COUNT_URL)
+    assert r.status_code in (401, 403) and "memory_count" not in r.text

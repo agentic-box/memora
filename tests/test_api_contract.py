@@ -9,6 +9,7 @@ shaping -- is the production code path.
 
 import hashlib
 import json
+import time
 
 import pytest
 from mcp.server.fastmcp import FastMCP
@@ -77,10 +78,6 @@ def app_factory(tmp_path, monkeypatch):
 
         monkeypatch.setattr(health, "readiness_payload_async", readiness)
         monkeypatch.setattr(health, "ensure_refresher", lambda: None)
-        # Item 446: health may carry an optional memory_count, which health_response.json (additionalProperties
-        # false, frozen at its tag) does not list. The fixtures replay the contract's own body, so the count is
-        # absent here; its presence and absence are tested in tests/test_api_v1.py.
-        monkeypatch.setattr(api_v1, "cached_count", lambda store: None)
         mcp = FastMCP("contract")
         assert api_v1.register_api_routes(mcp, bind_host="127.0.0.1",
                                           env={"MEMORA_API_TOKENS_FILE": str(tokens)})
@@ -140,3 +137,18 @@ def test_fixture_matches_the_live_handler(fixture, app_factory, monkeypatch):
         )
     problems = compare(fixture, response.status_code, response.json(), mode="exact")
     assert problems == [], problems
+
+
+@pytest.mark.parametrize("fixture", [f for f in FIXTURES if f["name"].startswith("health_") and f["response"]["status"] == 200],
+                         ids=lambda f: f["name"])
+def test_health_fixtures_hold_with_a_warm_count(fixture, app_factory, monkeypatch):
+    """Item 446: a warm memory_count must not change the DEFAULT health body (the count is opt-in)."""
+    mcp = app_factory((fixture.get("replay") or {}).get("probe", "ok"))
+    _install_stubs(fixture, monkeypatch, mcp)
+    monkeypatch.setitem(api_v1._count_cache, "memora", (time.monotonic(), time.monotonic(), 42))
+    request = fixture["request"]
+    with TestClient(mcp.streamable_http_app()) as client:
+        response = client.request(request["method"], request["path"], headers=request["headers"])
+        assert "memory_count" not in response.json()
+        problems = compare(fixture, response.status_code, response.json(), mode="exact")
+        assert problems == [], problems
