@@ -470,11 +470,6 @@ def _mark_primary_ok(primary_id: str) -> None:
         _primary_cooldown_until.pop(primary_id, None)
 
 
-def _record_primary_dimension(primary_id: str, dim: int) -> None:
-    with _failover_lock:
-        _primary_observed_dimensions[primary_id] = dim
-
-
 def _is_connection_or_timeout(exc: BaseException) -> bool:
     """True for transport failures that a second endpoint can cure. A 4xx
     caused by the request itself is never replayed elsewhere, even when

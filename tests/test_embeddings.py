@@ -2146,18 +2146,50 @@ def test_527_transport_classification_checks_4xx_chain_first_and_is_narrow():
     assert emb._is_connection_or_timeout(APIConnectionError("provider down")) is True
 
 
+class _CoordinatingDimensionLock:
+    """Lock wrapper that deterministically exposes the old split read/write
+    race: if a thread releases the lock without having established a dimension
+    (as the old check-then-set code did), hold it until both racers have also
+    read "unset" before allowing either to record."""
+
+    def __init__(self, primary_id, barrier):
+        self._primary_id = primary_id
+        self._barrier = barrier
+        self._real = threading.Lock()
+
+    def __enter__(self):
+        self._real.acquire()
+        return self
+
+    def __exit__(self, *_exc):
+        established = self._primary_id in emb._primary_observed_dimensions
+        self._real.release()
+        if not established:
+            try:
+                self._barrier.wait(timeout=2)
+            except threading.BrokenBarrierError:
+                pass
+        return False
+
+
 def test_527_concurrent_conflicting_first_dimensions_are_serialized(monkeypatch):
     _set_primary_and_fallback(monkeypatch)
     primary_id = emb._primary_endpoint_key(
         "primary-key", _PRIMARY_URL, "text-embedding-3-small"
     )
-    for _ in range(40):
+    for _ in range(10):
         emb._primary_observed_dimensions.clear()
-        barrier = threading.Barrier(3)
+        start_barrier = threading.Barrier(3)
+        lock_barrier = threading.Barrier(2)
+        monkeypatch.setattr(
+            emb,
+            "_failover_lock",
+            _CoordinatingDimensionLock(primary_id, lock_barrier),
+        )
         results = []
 
         def run(role, dim):
-            barrier.wait()
+            start_barrier.wait()
             try:
                 if role == "primary":
                     emb._check_and_record_primary_dimension(
@@ -2175,7 +2207,7 @@ def test_527_concurrent_conflicting_first_dimensions_are_serialized(monkeypatch)
         t2 = threading.Thread(target=run, args=("fallback", 4))
         t1.start()
         t2.start()
-        barrier.wait()
+        start_barrier.wait()
         t1.join()
         t2.join()
         assert len([r for r in results if r[0] == "ok"]) == 1, results
