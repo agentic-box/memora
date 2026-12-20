@@ -14,6 +14,8 @@ version, but the GitHub releases page only carries 0.3.2 and 0.3.3, so the
 
 ## Unreleased
 
+## 0.5.7.20 — 2026-12-20
+
 - **Embedding endpoint failover (Item 527).** New optional atomic pair `MEMORA_EMBEDDING_FALLBACK_BASE_URL` + `MEMORA_EMBEDDING_FALLBACK_API_KEY` (both set and non-empty, or neither; unset leaves behaviour unchanged). With a fallback configured, the primary uses a short timeout with no SDK retries; a connection error or timeout (never a request-caused 4xx) replays the same single or batch request on the fallback, and the primary is skipped for a brief cool-down before being tried again. A fallback whose returned dimension differs from the primary’s observed or the store’s configured/stored dense dimension is refused with a clear error and no vector is written, so stores cannot mix dimensions. Strict mode and the existing failure behaviour apply after both endpoints fail. Health and the deploy preflight report which endpoint is in use; README documents the configuration.
 
 ## 0.5.7.19 — 2026-12-20
