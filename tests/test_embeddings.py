@@ -12,6 +12,7 @@ import math
 import sqlite3
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 import types
 from typing import Any, Dict, List, Optional
@@ -1692,6 +1693,10 @@ def test_527_fallback_dimension_checked_against_stored_dimension(monkeypatch, tm
     conn.row_factory = sqlite3.Row
     conn.execute("CREATE TABLE memories_meta (key TEXT PRIMARY KEY, value TEXT)")
     conn.execute(
+        "CREATE TABLE memories_embeddings (memory_id INTEGER, embedding TEXT, "
+        "representation TEXT, dimension INTEGER)"
+    )
+    conn.execute(
         "INSERT INTO memories_meta(key, value) VALUES ('embedding_model', ?)",
         ("openai|text-embedding-3-small|dense:3",),
     )
@@ -1700,7 +1705,9 @@ def test_527_fallback_dimension_checked_against_stored_dimension(monkeypatch, tm
         "UPDATE memories_meta SET value = ? WHERE key = 'embedding_model'",
         ("openai|other-model|dense:9",),
     )
-    assert storage._stored_embedding_dim(conn) is None
+    # Explicit rebuilds may change model/dimension; ordinary writes retain it.
+    assert emb.store_expected_embedding_dim(conn, "openai", allow_model_change=True) is None
+    assert storage._stored_embedding_dim(conn) == 9
     conn.close()
 
 
@@ -1783,7 +1790,9 @@ def test_527_health_and_preflight_report_endpoint(monkeypatch):
 # Item 527 review round 4 — guard robustness, rebuild, cache and redaction
 # ---------------------------------------------------------------------------
 
-def _storage_store_with_dimensionless_stamp(tmp_path, monkeypatch):
+def _storage_store_with_dimensionless_stamp(
+    tmp_path, monkeypatch, stamp="openai|text-embedding-3-small|dense"
+):
     from memora import storage
     from memora.backends import LocalSQLiteBackend
 
@@ -1800,7 +1809,7 @@ def _storage_store_with_dimensionless_stamp(tmp_path, monkeypatch):
         )
         conn.execute(
             "INSERT OR REPLACE INTO memories_meta(key, value) VALUES ('embedding_model', ?)",
-            ("openai|text-embedding-3-small|dense",),
+            (stamp,),
         )
         conn.commit()
         memory_id = conn.execute("SELECT id FROM memories").fetchone()[0]
@@ -1808,11 +1817,21 @@ def _storage_store_with_dimensionless_stamp(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("operation", ["add", "update"])
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        "openai|text-embedding-3-small|dense",
+        "openai|old-model|dense:3",
+        "openai",
+    ],
+)
 def test_527_dimensionless_stamp_guards_real_add_and_update(
-    monkeypatch, tmp_path, operation
+    monkeypatch, tmp_path, operation, stamp
 ):
     _set_primary_and_fallback(monkeypatch)
-    storage, memory_id = _storage_store_with_dimensionless_stamp(tmp_path, monkeypatch)
+    storage, memory_id = _storage_store_with_dimensionless_stamp(
+        tmp_path, monkeypatch, stamp=stamp
+    )
     _routing(
         monkeypatch,
         {
@@ -2040,6 +2059,11 @@ def test_527_url_secrets_redacted_in_status_preflight_and_errors(monkeypatch, st
         emb.compute_embedding("hello", None, [], "openai")
     for secret in sentinels:
         assert secret not in str(ei.value)
+    rendered_tb = "".join(
+        traceback.format_exception(type(ei.value), ei.value, ei.value.__traceback__)
+    )
+    for secret in sentinels:
+        assert secret not in rendered_tb
 
 
 def test_527_failover_warning_redacts_url_and_key(monkeypatch, caplog):
@@ -2120,3 +2144,42 @@ def test_527_transport_classification_checks_4xx_chain_first_and_is_narrow():
     assert emb._is_connection_or_timeout(ConnectionRefusedError("refused")) is True
     assert emb._is_connection_or_timeout(TimeoutError("timed out")) is True
     assert emb._is_connection_or_timeout(APIConnectionError("provider down")) is True
+
+
+def test_527_concurrent_conflicting_first_dimensions_are_serialized(monkeypatch):
+    _set_primary_and_fallback(monkeypatch)
+    primary_id = emb._primary_endpoint_key(
+        "primary-key", _PRIMARY_URL, "text-embedding-3-small"
+    )
+    for _ in range(40):
+        emb._primary_observed_dimensions.clear()
+        barrier = threading.Barrier(3)
+        results = []
+
+        def run(role, dim):
+            barrier.wait()
+            try:
+                if role == "primary":
+                    emb._check_and_record_primary_dimension(
+                        dim, expected_dim=None, primary_id=primary_id
+                    )
+                else:
+                    emb._check_fallback_dimension(
+                        dim, expected_dim=None, primary_id=primary_id
+                    )
+                results.append(("ok", role, dim))
+            except Exception as exc:
+                results.append(("err", role, str(exc)))
+
+        t1 = threading.Thread(target=run, args=("primary", 3))
+        t2 = threading.Thread(target=run, args=("fallback", 4))
+        t1.start()
+        t2.start()
+        barrier.wait()
+        t1.join()
+        t2.join()
+        assert len([r for r in results if r[0] == "ok"]) == 1, results
+        errors = [r for r in results if r[0] == "err"]
+        assert len(errors) == 1 and "dimension mismatch" in errors[0][2], results
+        winner = next(r[2] for r in results if r[0] == "ok")
+        assert emb._primary_observed_dimensions[primary_id] == winner

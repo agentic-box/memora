@@ -161,7 +161,7 @@ def _strict_raise(backend: str, exc: BaseException) -> None:
         f"{_safe_exception_text(exc)}. "
         f"This is an embedding-provider/config failure, not a memora bug. "
         f"Fix the provider or unset MEMORA_EMBEDDING_STRICT to allow TF-IDF fallback."
-    ) from exc
+    ) from None
 
 
 def _get_embedding_text(
@@ -512,15 +512,37 @@ def _is_connection_or_timeout(exc: BaseException) -> bool:
     return False
 
 
-def _expected_dims_for(primary_id: str, expected_dim: Optional[int]) -> Set[int]:
-    expected: Set[int] = set()
-    if expected_dim is not None:
-        expected.add(int(expected_dim))
+def _validate_and_establish_dimension(
+    dim: int,
+    *,
+    expected_dim: Optional[int],
+    primary_id: str,
+    role: str,
+) -> None:
+    """Validate and record the endpoint dimension in ONE critical section so
+    two concurrent first calls cannot both observe "unset" and establish
+    conflicting dimensions. Refuses any mismatch before a vector is returned."""
     with _failover_lock:
+        expected: Set[int] = set()
+        if expected_dim is not None:
+            expected.add(int(expected_dim))
         observed = _primary_observed_dimensions.get(primary_id)
-    if observed is not None:
-        expected.add(int(observed))
-    return expected
+        if observed is not None:
+            expected.add(int(observed))
+        for want in sorted(expected):
+            if dim != want:
+                if role == "fallback":
+                    raise ValueError(
+                        f"fallback embedding dimension mismatch: fallback returned dense:{dim}, "
+                        f"expected dense:{want} from the primary configured/stored dimension; "
+                        f"refusing to use the fallback endpoint"
+                    )
+                raise ValueError(
+                    f"primary embedding dimension mismatch: primary returned dense:{dim}, "
+                    f"expected dense:{want} from the established/stored dimension; "
+                    f"refusing to mix dimensions"
+                )
+        _primary_observed_dimensions[primary_id] = int(dim)
 
 
 def _check_fallback_dimension(
@@ -533,14 +555,9 @@ def _check_fallback_dimension(
     observed or configured/stored dimension: mixing dimensions corrupts cosine
     similarity silently, so this is a hard failure before any write. A cold
     fallback establishes the dimension so a recovering primary cannot mix."""
-    for want in sorted(_expected_dims_for(primary_id, expected_dim)):
-        if dim != want:
-            raise ValueError(
-                f"fallback embedding dimension mismatch: fallback returned dense:{dim}, "
-                f"expected dense:{want} from the primary configured/stored dimension; "
-                f"refusing to use the fallback endpoint"
-            )
-    _record_primary_dimension(primary_id, int(dim))
+    _validate_and_establish_dimension(
+        dim, expected_dim=expected_dim, primary_id=primary_id, role="fallback"
+    )
 
 
 def _check_and_record_primary_dimension(
@@ -553,14 +570,9 @@ def _check_and_record_primary_dimension(
     dimension differs from the store/fallback-established dimension."""
     if resolve_embedding_fallback_credentials() is None:
         return
-    for want in sorted(_expected_dims_for(primary_id, expected_dim)):
-        if dim != want:
-            raise ValueError(
-                f"primary embedding dimension mismatch: primary returned dense:{dim}, "
-                f"expected dense:{want} from the established/stored dimension; "
-                f"refusing to mix dimensions"
-            )
-    _record_primary_dimension(primary_id, int(dim))
+    _validate_and_establish_dimension(
+        dim, expected_dim=expected_dim, primary_id=primary_id, role="primary"
+    )
 
 
 def _request_embeddings(openai_module, input_value: Any, model_name: str):
@@ -598,7 +610,7 @@ def _request_embeddings(openai_module, input_value: Any, model_name: str):
                 f"primary embedding endpoint failed ({_safe_exception_text(exc)}); "
                 f"fallback embedding endpoint failed "
                 f"({_safe_exception_text(fallback_exc)})"
-            ) from fallback_exc
+            ) from None
         return response, "fallback", primary_id
 
     _mark_primary_ok(primary_id)
@@ -798,7 +810,7 @@ def _compute_embedding_openai(
         raise EmbeddingProviderError(
             f"openai embeddings failed; refusing TF-IDF substitute for dense backend: "
             f"{_safe_exception_text(exc)}"
-        ) from exc
+        ) from None
 
 
 def compute_embedding(
@@ -960,7 +972,7 @@ def _compute_embeddings_openai_batch(
                 raise EmbeddingProviderError(
                     f"openai-batch chunk failed; refusing TF-IDF substitute for dense backend: "
                     f"{_safe_exception_text(chunk_exc)}"
-                ) from chunk_exc
+                ) from None
 
         assert len(all_results) == len(texts), (
             f"internal: result cardinality {len(all_results)} != {len(texts)}"
@@ -984,7 +996,7 @@ def _compute_embeddings_openai_batch(
         raise EmbeddingProviderError(
             f"openai-batch failed; refusing TF-IDF substitute for dense backend: "
             f"{_safe_exception_text(exc)}"
-        ) from exc
+        ) from None
 
 
 # --- Serialization ---
@@ -1723,13 +1735,33 @@ def _fallback_env_configured() -> bool:
     )
 
 
-def store_expected_embedding_dim(conn: sqlite3.Connection, current_model: str) -> Optional[int]:
+def _dimension_from_any_dense_stamp(stored: Optional[str]) -> Optional[int]:
+    if not stored or "|" not in stored:
+        return None
+    parts = normalize_fingerprint(stored).split("|")  # type: ignore[union-attr]
+    if len(parts) != 3 or not parts[2].startswith("dense:"):
+        return None
+    try:
+        return int(parts[2].split(":", 1)[1])
+    except (ValueError, IndexError):
+        return None
+
+
+def store_expected_embedding_dim(
+    conn: sqlite3.Connection,
+    current_model: str,
+    *,
+    allow_model_change: bool = False,
+) -> Optional[int]:
     """Resolve the store's expected dense dimension for the fallback guard.
 
-    Only reads the database when a fallback endpoint is configured, so the
-    ordinary path pays one env check. A lookup failure propagates instead of
-    silently disabling the guard; only an actually empty/unstamped store
-    returns None."""
+    Ordinary writes (allow_model_change=False) retain the store's existing
+    dense dimension even when its model stamp is old/legacy, so a changed
+    configured model cannot mix dimensions before an explicit rebuild.
+    Explicit rebuilds pass allow_model_change=True: a different-model store
+    starts unconstrained (the rebuild establishes and carries its dimension).
+    Only reads the database when a fallback endpoint is configured; lookup
+    failures propagate instead of silently disabling the guard."""
     if not _fallback_env_configured():
         return None
     try:
@@ -1740,14 +1772,21 @@ def store_expected_embedding_dim(conn: sqlite3.Connection, current_model: str) -
         kind = stored_dense_kind(stored, current_model)
         if stored is None or kind == "dense":
             return _sample_stored_dense_dimension(conn)
-        return None
+        if allow_model_change:
+            return None
+        # Ordinary write on a different-model/legacy stamp: keep the existing
+        # dimension (rows first, then any dense:N stamp) to prevent mixing.
+        sampled = _sample_stored_dense_dimension(conn)
+        if sampled is not None:
+            return sampled
+        return _dimension_from_any_dense_stamp(stored)
     except Exception as exc:
         if isinstance(exc, ValueError) and "stored dense dimensions" in str(exc):
             raise
         raise RuntimeError(
             "embedding dimension lookup failed; refusing to disable fallback "
             f"dimension guard: {_safe_exception_text(exc)}"
-        ) from exc
+        ) from None
 
 
 def normalize_fingerprint(fp: Optional[str]) -> Optional[str]:
@@ -2110,7 +2149,9 @@ def rebuild_all_embeddings(conn: sqlite3.Connection, embedding_model: str) -> in
     total = len(rows)
     # Resolve once (and avoid any model read when fallback is unset). A cold
     # fallback establishes the dimension used by every later outer chunk.
-    expected_dim = store_expected_embedding_dim(conn, embedding_model)
+    expected_dim = store_expected_embedding_dim(
+        conn, embedding_model, allow_model_change=True
+    )
     fallback_configured = _fallback_env_configured()
     established_rep: Optional[str] = None
     for start in range(0, total, chunk_size):
