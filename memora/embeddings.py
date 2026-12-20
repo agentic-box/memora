@@ -196,6 +196,8 @@ def _key_fingerprint(api_key: str) -> str:
 # cool-down stops each call re-probing a host already known to be down.
 _PRIMARY_FAILOVER_TIMEOUT_SECONDS = 3.0
 _FALLBACK_PRIMARY_COOLDOWN_SECONDS = 30.0
+_EMBEDDING_REQUEST_TIMEOUT_SECONDS = 90.0
+_EMBEDDING_MAX_RETRIES = 1
 
 # Process-global failover state, keyed by the primary endpoint identity (never
 # the raw key). _clock is a hook for tests and monotonic in production.
@@ -877,8 +879,6 @@ _REBUILD_LEASE_SECONDS = 300
 # D1 executes a repair upsert as one HTTP statement. At its documented
 # 4–8-second statement latency, 20 keeps a heartbeat well inside the 300s TTL.
 _REBUILD_REPAIR_CHUNK_SIZE = 20
-_EMBEDDING_REQUEST_TIMEOUT_SECONDS = 90.0
-_EMBEDDING_MAX_RETRIES = 1
 _DEFAULT_REBUILD_CHUNK_SIZE = 32
 
 
