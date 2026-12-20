@@ -26,6 +26,7 @@ from .hierarchy import (
     get_existing_hierarchy_paths,
     suggest_hierarchy_from_similar,
 )
+from .token_estimate import estimate_tokens
 from .storage import (
     DatabaseRegistryError,
     _redact_secrets,
@@ -1457,6 +1458,7 @@ async def memory_create_section(
 _FIELDS_UNIVERSAL = frozenset({
     "id", "content", "content_preview", "tags", "created_at", "updated_at",
     "metadata", "importance", "importance_score", "last_accessed", "access_count",
+    "estimated_tokens",
 })
 _FIELDS_SEARCH_ONLY = frozenset({"score"})
 _FIELDS_ALL = _FIELDS_UNIVERSAL | _FIELDS_SEARCH_ONLY
@@ -1519,6 +1521,26 @@ def _project_fields(
     if warning:
         projected["_field_warning"] = warning
     return projected
+
+
+def _memory_content_for_estimate(memory: Dict[str, Any]) -> str:
+    """The content actually returned for a memory dict (full or preview)."""
+    for key in ("content", "content_preview", "preview"):
+        if key in memory:
+            return memory.get(key) or ""
+    return ""
+
+
+def _annotate_estimated_tokens(memory: Dict[str, Any]) -> None:
+    memory["estimated_tokens"] = estimate_tokens(_memory_content_for_estimate(memory))
+
+
+def _sum_estimated_tokens(memories: List[Dict[str, Any]]) -> int:
+    return sum(
+        int(m.get("estimated_tokens") or 0)
+        for m in memories
+        if isinstance(m, dict)
+    )
 
 
 def _apply_content_projection(
@@ -1589,6 +1611,7 @@ async def memory_list(
         content_mode: "preview" (default) returns truncated content_preview; "full" returns complete content
         preview_chars: Max chars for preview (default: 120, ignored when content_mode="full")
         fields: Optional list of fields to return (e.g. ["id","content_preview","tags"]). None returns all fields.
+                Include "estimated_tokens" to get per-memory and response totals under a projection.
         follow: Lineage mode. Default ``active`` (excludes superseded memories).
                 ``latest`` resolves each hit to its current version;
                 ``full_history`` expands supersession chains;
@@ -1610,6 +1633,9 @@ async def memory_list(
         return {"error": "invalid_filters", "message": str(exc)}
     _ledger_note(items)
     items = _apply_content_projection(items, content_mode, preview_chars)
+    for item in items:
+        _annotate_estimated_tokens(item)
+    include_tokens = not fields or "estimated_tokens" in set(fields)
     response: Dict[str, Any] = {"count": len(items)}
     if fields:
         try:
@@ -1624,6 +1650,8 @@ async def memory_list(
                 warnings.add(w)
         if warnings:
             response["warning"] = "; ".join(sorted(warnings))
+    if include_tokens:
+        response["estimated_tokens"] = _sum_estimated_tokens(items)
     response["memories"] = items
     response["profile"] = _last_call_profile()
     return response
@@ -1674,9 +1702,15 @@ async def memory_list_compact(
             "preview": preview,
             "tags": item.get("tags", []),
             "created_at": item.get("created_at"),
+            "estimated_tokens": estimate_tokens(preview),
         })
 
-    return {"count": len(compact_items), "memories": compact_items, "profile": _last_call_profile()}
+    return {
+        "count": len(compact_items),
+        "memories": compact_items,
+        "estimated_tokens": _sum_estimated_tokens(compact_items),
+        "profile": _last_call_profile(),
+    }
 
 
 @mcp.tool()
@@ -2137,6 +2171,7 @@ async def memory_get(
         memory_id: ID of the memory to retrieve
         include_images: If False, strip image data from metadata to reduce response size
         fields: Optional list of fields to return (e.g. ["id","content","tags"]). None returns all fields.
+                Include "estimated_tokens" to get it under a projection.
         follow: Lineage mode. Default ``latest`` (resolve superseded id to the current leaf).
                 ``full_history`` adds a ``history`` key with all versions root-to-leaf;
                 ``all`` returns the exact requested id with no chain walk (forensic).
@@ -2184,6 +2219,11 @@ async def memory_get(
             _strip_images(hist_mem)
 
     _ledger_note(record)
+    _annotate_estimated_tokens(record)
+    for hist_mem in record.get("history", []):
+        if isinstance(hist_mem, dict):
+            _annotate_estimated_tokens(hist_mem)
+    include_tokens = not fields or "estimated_tokens" in set(fields)
     if fields:
         try:
             record = _project_fields(record, fields, is_search=False)
@@ -2191,6 +2231,11 @@ async def memory_get(
             return {"error": "invalid_fields", "message": str(exc)}
 
     response: Dict[str, Any] = {"memory": record}
+    if include_tokens and isinstance(record, dict) and "estimated_tokens" in record:
+        total = int(record.get("estimated_tokens") or 0)
+        if not fields:
+            total += _sum_estimated_tokens(record.get("history", []))
+        response["estimated_tokens"] = total
     w = record.pop("_field_warning", None) if isinstance(record, dict) else None
     if w:
         response["warning"] = w
@@ -2419,7 +2464,8 @@ async def memory_semantic_search(
         content_mode: "preview" (default) returns truncated content_preview; "full" returns complete content
         preview_chars: Max chars for preview (default: 300, ignored when content_mode="full")
         fields: Optional list of fields to return. Include "score" to keep {memory, score} envelope;
-                omit "score" for flat list of memory dicts.
+                omit "score" for flat list of memory dicts. Include "estimated_tokens" to get
+                per-memory and response totals under a projection.
         follow: Lineage mode. Default ``active`` (excludes superseded memories).
                 ``latest`` / ``full_history`` as documented on memory_list;
                 ``all`` is the explicit unfiltered forensic escape hatch.
@@ -2455,7 +2501,9 @@ async def memory_semantic_search(
     for entry in results:
         if "memory" in entry:
             [projected] = _apply_content_projection([entry["memory"]], content_mode, preview_chars)
+            _annotate_estimated_tokens(projected)
             entry["memory"] = projected
+    include_tokens = not fields or "estimated_tokens" in set(fields)
     response: Dict[str, Any] = {"count": len(results)}
     if fields:
         try:
@@ -2464,6 +2512,9 @@ async def memory_semantic_search(
             return {"error": "invalid_fields", "message": str(exc)}
         if warning:
             response["warning"] = warning
+    if include_tokens:
+        returned = [e.get("memory", e) if isinstance(e, dict) else e for e in results]
+        response["estimated_tokens"] = _sum_estimated_tokens(returned)
     response["results"] = results
     response["profile"] = _last_call_profile()
     return response
@@ -2513,7 +2564,8 @@ async def memory_hybrid_search(
         content_mode: "preview" (default) returns truncated content_preview; "full" returns complete content
         preview_chars: Max chars for preview (default: 300, ignored when content_mode="full")
         fields: Optional list of fields to return. Include "score" to keep {memory, score} envelope;
-                omit "score" for flat list of memory dicts.
+                omit "score" for flat list of memory dicts. Include "estimated_tokens" to get
+                per-memory and response totals under a projection.
         follow: Lineage mode. Default ``active`` (excludes superseded memories).
                 ``latest`` / ``full_history`` as documented on memory_list;
                 ``all`` is the explicit unfiltered forensic escape hatch.
@@ -2568,7 +2620,9 @@ async def memory_hybrid_search(
     for entry in results:
         if "memory" in entry:
             [projected] = _apply_content_projection([entry["memory"]], content_mode, preview_chars)
+            _annotate_estimated_tokens(projected)
             entry["memory"] = projected
+    include_tokens = not fields or "estimated_tokens" in set(fields)
     response: Dict[str, Any] = {"count": len(results)}
     if fields:
         try:
@@ -2577,6 +2631,9 @@ async def memory_hybrid_search(
             return {"error": "invalid_fields", "message": str(exc)}
         if warning:
             response["warning"] = warning
+    if include_tokens:
+        returned = [e.get("memory", e) if isinstance(e, dict) else e for e in results]
+        response["estimated_tokens"] = _sum_estimated_tokens(returned)
     response["results"] = results
     response["profile"] = _last_call_profile()
     return response
@@ -2625,10 +2682,13 @@ async def memory_context(
             Filters, as memory_hybrid_search.
 
     Returns:
-        ``{digest: {id, content, created_at} | null, hits: [{id, score, preview,
-        tags, created_at, item?}], truncated, budget_used, query}``. ``item`` is
+        ``{digest: {id, content, created_at, estimated_tokens} | null, hits:
+        [{id, score, preview, estimated_tokens, tags, created_at, item?}],
+        truncated, budget_used, query, estimated_tokens}``. ``item`` is
         metadata.item when present. ``budget_used`` counts the digest content
-        and the previews. No digest is ``null``, never an error.
+        and the previews (chars, unchanged); ``estimated_tokens`` is the sum of
+        the per-memory estimates for the returned digest content and hit
+        previews. No digest is ``null``, never an error.
     """
     query = (query or "").strip()
     if not query:
@@ -2678,7 +2738,8 @@ async def memory_context(
             text = text[:cap]
         used += len(text)
         digest = {"id": digest_row["id"], "content": text,
-                  "created_at": digest_row.get("created_at")}
+                  "created_at": digest_row.get("created_at"),
+                  "estimated_tokens": estimate_tokens(text)}
 
     hits: List[Dict[str, Any]] = []
     noted: List[Dict[str, Any]] = []
@@ -2697,6 +2758,7 @@ async def memory_context(
         used += len(preview)
         hit: Dict[str, Any] = {
             "id": memory["id"], "score": entry["score"], "preview": preview,
+            "estimated_tokens": estimate_tokens(preview),
             "tags": memory.get("tags", []), "created_at": memory.get("created_at"),
         }
         if isinstance(meta, dict) and meta.get("item") is not None:
@@ -2706,8 +2768,12 @@ async def memory_context(
     if digest_row is not None:
         noted.append(digest_row)
     _ledger_note(noted)
+    total_tokens = sum(h["estimated_tokens"] for h in hits)
+    if digest is not None:
+        total_tokens += digest["estimated_tokens"]
     return {"digest": digest, "hits": hits, "truncated": truncated,
-            "budget_used": used, "query": query}
+            "budget_used": used, "query": query,
+            "estimated_tokens": total_tokens}
 
 
 @mcp.tool()

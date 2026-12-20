@@ -63,6 +63,25 @@ An MCP memory layer for agents: structured storage, semantic retrieval, graph re
 - 🧠 **Memory Insights** - Activity summary, stale detection, consolidation suggestions, and LLM-powered pattern analysis
 - 📜 **Action History** - Track all memory operations (create, update, delete, merge, boost, link) with grouped timeline view
 
+### Token estimates in responses
+
+`memory_get`, `memory_list`, `memory_list_compact`, `memory_semantic_search`,
+`memory_hybrid_search` and `memory_context` return an `estimated_tokens` value
+for each memory (or hit preview, or digest) as actually returned: a preview is
+estimated from the preview text, not the full memory. Each such response also
+has a top-level `estimated_tokens` total for the whole returned payload.
+
+The estimate is deliberately cheap and dependency-free:
+`ceil(len(text.encode("utf-8")) / 4)` (about four UTF-8 bytes per token, so
+non-ASCII text gets proportionally more weight). Expect roughly 25-30% error on
+English prose and a larger error, commonly 40-50%, on non-Latin scripts and
+emoji; it is a pre-pull size signal, not a tokenizer or billing figure. No
+stored data or schema changes: estimates are computed at response time.
+
+With an explicit `fields` projection, existing output is unchanged unless
+`estimated_tokens` is included in `fields`; then per-memory estimates and the
+response total are included too.
+
 ## JSON API (`/api/v1`)
 
 The server can expose a plain JSON API at `/api/v1/<store>/{health,search,absorb}`
