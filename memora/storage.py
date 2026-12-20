@@ -2310,6 +2310,7 @@ def multi_query_hybrid_search(
             tags_any=tags_any,
             tags_all=tags_all,
             tags_none=tags_none,
+            apply_importance_boost=False,
         )
         for rank, result in enumerate(per_query_results):
             memory = result.get("memory", result)
@@ -2317,6 +2318,11 @@ def multi_query_hybrid_search(
             memories_by_id[memory_id] = memory
             rrf_contribution = 1.0 / (rrf_k + rank)
             fused_scores[memory_id] = fused_scores.get(memory_id, 0) + rrf_contribution
+
+    # Importance may break near-ties, capped so relevance still dominates.
+    apply_access_overlay(conn, list(memories_by_id.values()))
+    for memory_id in fused_scores:
+        fused_scores[memory_id] *= importance_boost_factor(memories_by_id.get(memory_id))
 
     # Sort by fused score, return top_k
     sorted_ids = sorted(fused_scores.keys(), key=lambda x: fused_scores[x], reverse=True)
@@ -2333,6 +2339,9 @@ def multi_query_hybrid_search(
             "memory": memories_by_id[memory_id],
         })
 
+    result_memories = [r["memory"] for r in results]
+    record_memory_access(conn, [m["id"] for m in result_memories])
+    apply_access_overlay(conn, result_memories)
     return results
 
 
@@ -9920,6 +9929,7 @@ def hybrid_search(
     auto_rebuild: bool = True,
     follow: Optional[str] = None,
     project: Optional[str] = None,
+    apply_importance_boost: bool = True,
 ) -> List[Dict[str, Any]]:
     """Hybrid search; see hybrid_search_scored. Returns {score, memory} items
     (the fused score), exactly as before the scored variant existed."""
@@ -9931,6 +9941,7 @@ def hybrid_search(
             date_from=date_from, date_to=date_to, tags_any=tags_any,
             tags_all=tags_all, tags_none=tags_none, auto_rebuild=auto_rebuild,
             follow=follow, project=project,
+            apply_importance_boost=apply_importance_boost,
         )
     ]
 
@@ -9953,6 +9964,7 @@ def hybrid_search_scored(
     project: Optional[str] = None,
     read_only: bool = False,
     coverage: Optional[Dict[str, Any]] = None,
+    apply_importance_boost: bool = True,
 ) -> List[Dict[str, Any]]:
     """Combine FTS keyword search and semantic vector search using Reciprocal Rank Fusion.
 
@@ -10044,7 +10056,14 @@ def hybrid_search_scored(
         rrf_contribution = keyword_weight / (rrf_k + rank)
         scores[memory_id] = scores.get(memory_id, 0) + rrf_contribution
 
-    # 4. Sort by combined score and apply filters
+    # 4. Overlay local usage counts and apply a bounded importance boost
+    # before ordering: it may break near-ties but never overrides relevance.
+    if apply_importance_boost:
+        apply_access_overlay(conn, list(memories_by_id.values()))
+        for memory_id in scores:
+            scores[memory_id] *= importance_boost_factor(memories_by_id.get(memory_id))
+
+    # Sort by combined score and apply filters
     sorted_ids = sorted(scores.keys(), key=lambda x: scores[x], reverse=True)
 
     results: List[Dict[str, Any]] = []
@@ -10126,7 +10145,7 @@ def calculate_importance(
         recency = 1.0
 
     # Access boost (logarithmic to prevent runaway scores)
-    access = access_count if access_count is not None else 0
+    access = max(0, access_count if access_count is not None else 0)
     access_factor = 1 + math.log(access + 1) * 0.1
 
     return round(base * recency * access_factor, 4)
@@ -10145,6 +10164,179 @@ def _track_access(conn: sqlite3.Connection, memory_id: int) -> None:
         (now, memory_id),
     )
     # Don't commit here - let caller manage transaction
+
+
+# ---------------------------------------------------------------------------
+# Local usage tracking + bounded importance boost (Item 523).
+#
+# Access counters live in the local-only memories_access table, never in the
+# replicated memories columns: an UPDATE to memories.access_count would fire
+# the sync trigger and enqueue an outbox row to D1 on every read. The local
+# table is not in SYNC_TABLES (no triggers), so tracking stays local.
+
+ACCESS_TABLE = "memories_access"
+IMPORTANCE_BOOST_MAX = 0.10  # at most +10% ranking score, so relevance dominates
+IMPORTANCE_BOOST_HALF = 1.0  # importance_score at which half the cap applies
+ACCESS_TRACKING_BUSY_TIMEOUT_MS = 25  # fail-fast bookkeeping, never stall a read
+
+
+def _is_cloud_cache_connection(conn: sqlite3.Connection) -> bool:
+    from .backends import CloudSQLiteBackend
+
+    return isinstance(getattr(conn, "_backend", None), CloudSQLiteBackend)
+
+
+def _skip_access_tracking(conn: sqlite3.Connection) -> bool:
+    if isinstance(conn, D1Connection):
+        return True
+    if _is_cloud_cache_connection(conn):
+        return True  # cloud cache uploads the whole DB; keep usage off it
+    if getattr(conn, "read_only", False):
+        return True
+    if getattr(conn, "_memora_release", None) is not None:
+        return True  # LocalSQLiteBackend.connect_read_only()
+    try:
+        from .tool_profile import READ_ONLY
+        if READ_ONLY.get():
+            return True  # /mcp-read session
+    except Exception:
+        pass
+    return False
+
+
+def _write_access_batch(conn: sqlite3.Connection, ids: Sequence[int], now: str) -> None:
+    conn.executemany(
+        """
+        INSERT INTO memories_access (memory_id, access_count, last_accessed)
+        VALUES (?, 1, ?)
+        ON CONFLICT(memory_id) DO UPDATE SET
+            access_count = memories_access.access_count + 1,
+            last_accessed = excluded.last_accessed
+        """,
+        [(memory_id, now) for memory_id in ids],
+    )
+    conn.commit()
+
+
+def record_memory_access(conn: sqlite3.Connection, memory_ids: Iterable[Any]) -> None:
+    """Increment local usage counters once per memory id in a single batch.
+
+    Never raises and never writes to replicated tables: tracking is best
+    effort, and a read must not fail or stall because usage bookkeeping did.
+    Skips a connection already inside a caller transaction so tracking can
+    never commit or roll it back, and uses a short busy timeout so a locked
+    store drops the bookkeeping instead of stalling the read.
+    """
+    prev_timeout = None
+    started = False
+    try:
+        ids = sorted({int(mid) for mid in memory_ids
+                      if isinstance(mid, int) and not isinstance(mid, bool)})
+        if not ids or _skip_access_tracking(conn):
+            return
+        if getattr(conn, "in_transaction", False):
+            return  # never commit or roll back the caller's open transaction
+        try:
+            row = conn.execute("PRAGMA busy_timeout").fetchone()
+            if row is not None:
+                prev_timeout = int(row[0])
+            conn.execute(f"PRAGMA busy_timeout = {int(ACCESS_TRACKING_BUSY_TIMEOUT_MS)}")
+        except Exception:
+            prev_timeout = None
+        now = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
+        started = True
+        _write_access_batch(conn, ids, now)
+    except Exception as exc:  # noqa: BLE001 - tracking is strictly best effort
+        logger.warning("memory access tracking failed: %s", exc)
+        try:
+            if started and getattr(conn, "in_transaction", False):
+                conn.rollback()  # only our own in-progress batch, never the caller's
+        except Exception:
+            pass
+    finally:
+        if prev_timeout is not None:
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {int(prev_timeout)}")
+            except Exception:
+                pass
+
+
+def _read_access_rows(conn: sqlite3.Connection, ids: Sequence[int]) -> Dict[int, Tuple[int, str]]:
+    if isinstance(conn, D1Connection) or _is_cloud_cache_connection(conn) or not ids:
+        return {}
+    out: Dict[int, Tuple[int, str]] = {}
+    try:
+        for i in range(0, len(ids), 500):
+            chunk = list(ids[i:i + 500])
+            marks = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"SELECT memory_id, access_count, last_accessed FROM memories_access "
+                f"WHERE memory_id IN ({marks})", chunk,
+            ).fetchall():
+                try:
+                    memory_id = int(row[0])
+                    count = int(row[1])
+                except (TypeError, ValueError):
+                    continue
+                if count < 0:
+                    count = 0  # malformed local counter: treat as untracked
+                last = row[2] if isinstance(row[2], str) or row[2] is None else str(row[2])
+                out[memory_id] = (count, last)
+    except Exception as exc:  # missing table on an old/frozen/minimal store
+        logger.debug("memory access overlay unavailable: %s", exc)
+    return out
+
+
+def apply_access_overlay(conn: sqlite3.Connection, records: Iterable[Dict[str, Any]]) -> None:
+    """Overlay local usage counts onto serialised memory dicts in place."""
+    recs = [r for r in records if isinstance(r, dict) and isinstance(r.get("id"), int)]
+    if not recs:
+        return
+    ids = sorted({r["id"] for r in recs})
+    rows = _read_access_rows(conn, ids)
+    if not rows:
+        return
+    for rec in recs:
+        hit = rows.get(rec["id"])
+        if hit is None:
+            continue
+        count, last = hit
+        rec["access_count"] = count
+        rec["last_accessed"] = last
+        if "importance_score" in rec or "importance" in rec:
+            base = rec.get("importance", 1.0)
+            try:
+                rec["importance_score"] = calculate_importance(
+                    rec.get("created_at") or "",
+                    base if base is not None else 1.0,
+                    count,
+                )
+            except Exception:
+                pass  # overlay data must never fail the read
+
+
+def importance_boost_factor(memory: Optional[Dict[str, Any]]) -> float:
+    """Bounded multiplicative ranking boost from importance_score.
+
+    Only importance above the neutral default (1.0) earns a boost, saturating
+    smoothly at IMPORTANCE_BOOST_MAX. Ranges in [1, 1 + IMPORTANCE_BOOST_MAX],
+    so it can break near-ties but cannot overturn a clearly more relevant
+    result (>10% score gap).
+    """
+    if not isinstance(memory, dict):
+        return 1.0
+    raw = memory.get("importance_score")
+    if raw is None:
+        raw = memory.get("importance", 0.0)
+    try:
+        score = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(score) or score <= 1.0:
+        return 1.0
+    excess = score - 1.0
+    weight = excess / (excess + IMPORTANCE_BOOST_HALF)
+    return 1.0 + IMPORTANCE_BOOST_MAX * weight
 
 
 def boost_memory(

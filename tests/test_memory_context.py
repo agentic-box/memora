@@ -3,7 +3,7 @@ import asyncio
 
 import pytest
 
-from memora import server
+from memora import read_ledger, server
 
 
 def _mk(content, tags=None, metadata=None):
@@ -148,6 +148,7 @@ def test_read_ledger_records_context_call(local_db, tmp_path, monkeypatch):
     path = tmp_path / "led.jsonl"
     monkeypatch.setenv("MEMORA_READ_LEDGER", str(path))
     _ctx()
+    assert read_ledger.flush(10)
     rows = [json.loads(x) for x in path.read_text().splitlines()]
     assert [r["tool"] for r in rows] == ["memory_context"]
     assert a in [m["id"] for m in rows[0]["memories"]]

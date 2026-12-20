@@ -10,7 +10,7 @@ import time
 import pytest
 
 import memora.server as server
-from memora import read_ledger
+from memora import read_ledger, storage
 
 SECRET = "SENTINEL-BODY-do-not-log-7731"
 
@@ -111,6 +111,9 @@ def test_query_text_is_truncated_and_hash_covers_the_whole_query(local_db, tmp_p
 
 
 def test_a_failing_append_never_fails_or_changes_the_read(local_db, tmp_path, monkeypatch, caplog):
+    # Usage tracking changes access_count/importance_score on every read
+    # (Item 523); disable it so this test isolates the read-ledger contract.
+    monkeypatch.setattr(storage, "record_memory_access", lambda *a, **k: None)
     mid = _mk("stable note")
     baseline = asyncio.run(server.memory_get(mid))
     blocker = tmp_path / "file"

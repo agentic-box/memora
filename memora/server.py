@@ -404,9 +404,28 @@ def _create_memory(
     )
 
 
+def _track_and_overlay_memories(conn, memories) -> None:
+    """Record one access per distinct returned memory and refresh every copy."""
+    from . import storage as _storage
+    recs = [m for m in memories if isinstance(m, dict)]
+    if not recs:
+        return
+    _storage.apply_access_overlay(conn, recs)
+    ids = sorted({m["id"] for m in recs if isinstance(m.get("id"), int)})
+    _storage.record_memory_access(conn, ids)
+    _storage.apply_access_overlay(conn, recs)
+
+
 @_with_connection(profile=True)
-def _get_memory(conn, memory_id: int, follow: Optional[str] = None):
-    return get_memory(conn, memory_id, follow=follow)
+def _get_memory(conn, memory_id: int, follow: Optional[str] = None,
+                track_access: bool = False, track_nested: bool = True):
+    record = get_memory(conn, memory_id, follow=follow)
+    if record and track_access:
+        recs = [record]
+        if track_nested and isinstance(record.get("history"), list):
+            recs.extend(h for h in record["history"] if isinstance(h, dict))
+        _track_and_overlay_memories(conn, recs)
+    return record
 
 
 @_with_connection
@@ -581,8 +600,9 @@ def _semantic_search(
     top_k: Optional[int],
     min_score: Optional[float],
     follow: Optional[str] = None,
+    track_access: bool = False,
 ):
-    return semantic_search(
+    results = semantic_search(
         conn,
         query,
         metadata_filters=metadata_filters,
@@ -590,6 +610,9 @@ def _semantic_search(
         min_score=min_score,
         follow=follow,
     )
+    if track_access:
+        _track_and_overlay_memories(conn, [r.get("memory", r) for r in results])
+    return results
 
 
 def _resolve_search_cap(
@@ -632,30 +655,35 @@ def _hybrid_search(
     tags_none: Optional[List[str]],
     follow: Optional[str] = None,
     engine: str = "v2",
+    track_access: bool = False,
 ):
     if engine == "v2":
         # Item 260/262: retrieval v2 (ranked keyword leg + identifier lookup +
         # dense, weighted RRF), the default engine. semantic_weight does not
         # apply: the per-leg weights are retrieval.search_v2 knobs.
-        return _search_v2_items(
+        results = _search_v2_items(
             conn, query, top_k=top_k, min_score=min_score,
             metadata_filters=metadata_filters, date_from=date_from, date_to=date_to,
             tags_any=tags_any, tags_all=tags_all, tags_none=tags_none, follow=follow,
         )
-    return hybrid_search(
-        conn,
-        query,
-        semantic_weight=semantic_weight,
-        top_k=top_k,
-        min_score=min_score,
-        metadata_filters=metadata_filters,
-        date_from=date_from,
-        date_to=date_to,
-        tags_any=tags_any,
-        tags_all=tags_all,
-        tags_none=tags_none,
-        follow=follow,
-    )
+    else:
+        results = hybrid_search(
+            conn,
+            query,
+            semantic_weight=semantic_weight,
+            top_k=top_k,
+            min_score=min_score,
+            metadata_filters=metadata_filters,
+            date_from=date_from,
+            date_to=date_to,
+            tags_any=tags_any,
+            tags_all=tags_all,
+            tags_none=tags_none,
+            follow=follow,
+        )
+    if track_access:
+        _track_and_overlay_memories(conn, [r.get("memory", r) for r in results])
+    return results
 
 
 def _digest_memory_preview(memory: Dict[str, Any], preview_chars: int) -> Dict[str, Any]:
@@ -1434,6 +1462,25 @@ _FIELDS_SEARCH_ONLY = frozenset({"score"})
 _FIELDS_ALL = _FIELDS_UNIVERSAL | _FIELDS_SEARCH_ONLY
 
 
+def _check_fields(fields: Optional[List[str]], *, is_search: bool = False) -> None:
+    if not fields:
+        return
+    requested = set(fields)
+    allowed = _FIELDS_ALL if is_search else _FIELDS_UNIVERSAL
+    unknown = requested - allowed
+    if not unknown:
+        return
+    search_only_misuse = unknown & _FIELDS_SEARCH_ONLY
+    if search_only_misuse and not is_search:
+        raise ValueError(
+            f"Field(s) {sorted(search_only_misuse)} are only available on search tools, "
+            f"not on memory_list or memory_get"
+        )
+    truly_unknown = unknown - _FIELDS_SEARCH_ONLY
+    if truly_unknown:
+        raise ValueError(f"Unknown field(s): {sorted(truly_unknown)}")
+
+
 def _project_fields(
     memory_dict: Dict[str, Any],
     fields: Optional[List[str]],
@@ -1448,21 +1495,8 @@ def _project_fields(
     if not fields:
         return memory_dict
 
+    _check_fields(fields, is_search=is_search)
     requested = set(fields)
-    allowed = _FIELDS_ALL if is_search else _FIELDS_UNIVERSAL
-    unknown = requested - allowed
-    if unknown:
-        # Check if it's a search-only field used on a non-search tool
-        search_only_misuse = unknown & _FIELDS_SEARCH_ONLY
-        if search_only_misuse and not is_search:
-            raise ValueError(
-                f"Field(s) {sorted(search_only_misuse)} are only available on search tools, "
-                f"not on memory_list or memory_get"
-            )
-        truly_unknown = unknown - _FIELDS_SEARCH_ONLY
-        if truly_unknown:
-            raise ValueError(f"Unknown field(s): {sorted(truly_unknown)}")
-
     # Always include id
     requested.add("id")
 
@@ -2112,8 +2146,15 @@ async def memory_get(
                 new supersedes edge does not restore it (follow="all" reads it).
     """
     try:
+        _check_fields(fields, is_search=False)
+    except ValueError as exc:
+        return {"error": "invalid_fields", "message": str(exc)}
+    try:
         effective_follow = resolve_follow(follow, default=DEFAULT_FOLLOW_GET, for_get=True)
-        record = await _get_memory(memory_id, follow=effective_follow)
+        record = await _get_memory(
+            memory_id, follow=effective_follow, track_access=True,
+            track_nested=not fields,
+        )
     except ValueError as exc:
         return {"error": "invalid_follow", "message": str(exc)}
     if not record:
@@ -2385,6 +2426,10 @@ async def memory_semantic_search(
                 Omitting follow is NOT unfiltered — it means the safe default.
     """
     try:
+        _check_fields(fields, is_search=True)
+    except ValueError as exc:
+        return {"error": "invalid_fields", "message": str(exc)}
+    try:
         effective_follow = resolve_follow(follow, default=DEFAULT_FOLLOW_LIST)
     except ValueError as exc:
         return {"error": "invalid_follow", "message": str(exc)}
@@ -2397,6 +2442,7 @@ async def memory_semantic_search(
             cap,
             min_score,
             follow=effective_follow,
+            track_access=True,
         )
     except ValueError as exc:
         return {"error": "invalid_filters", "message": str(exc)}
@@ -2487,6 +2533,10 @@ async def memory_hybrid_search(
     if engine not in ("v1", "v2"):
         return {"error": "invalid_engine", "message": "engine must be 'v1' or 'v2'"}
     try:
+        _check_fields(fields, is_search=True)
+    except ValueError as exc:
+        return {"error": "invalid_fields", "message": str(exc)}
+    try:
         effective_follow = resolve_follow(follow, default=DEFAULT_FOLLOW_LIST)
     except ValueError as exc:
         return {"error": "invalid_follow", "message": str(exc)}
@@ -2505,6 +2555,7 @@ async def memory_hybrid_search(
             tags_none,
             follow=effective_follow,
             engine=engine,
+            track_access=True,
         )
     except ValueError as exc:
         return {"error": "invalid_filters", "message": str(exc)}

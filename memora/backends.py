@@ -1652,9 +1652,14 @@ class CloudSQLiteBackend(StorageBackend):
                 return attr
 
             def __enter__(self):
-                return self._conn.__enter__()
+                # Keep the wrapper as the `with` target so cloud identity
+                # (_backend) survives; sqlite3's __enter__ returns itself.
+                self._conn.__enter__()
+                return self
 
             def __exit__(self, *args):
+                # Same sqlite3 semantics: commit on success, rollback on
+                # exception, never close, same return value.
                 return self._conn.__exit__(*args)
 
         return TrackedConnection(conn, self)

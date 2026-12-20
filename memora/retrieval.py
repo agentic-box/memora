@@ -581,6 +581,11 @@ def search_v2(
                 legs.append((decompose_weight, dense(p, False)))
 
     scores = weighted_rrf(legs, rrf_k)
+    # Local usage overlay and bounded importance boost: breaks near-ties only
+    # (multiplicative cap IMPORTANCE_BOOST_MAX), never overturns relevance.
+    storage.apply_access_overlay(conn, list(memories.values()))
+    for mid in scores:
+        scores[mid] *= storage.importance_boost_factor(memories.get(mid))
     # Equal fused scores: newer memory (higher id) first.
     order = sorted(scores, key=lambda i: (-scores[i], -i))
     results: List[Dict[str, Any]] = []

@@ -244,6 +244,9 @@ def _seed_default_probe(token):
 def test_default_engine_is_v2_and_v1_stays_unchanged(local_db, monkeypatch):
     token = "defaultprobe-zzxq"
     _seed_default_probe(token)
+    # Access tracking is Item 523 behaviour, not engine routing: keep the
+    # server call from changing what the immediate direct comparison sees.
+    monkeypatch.setattr(storage, "record_memory_access", lambda *a, **k: None)
     v2_calls = []
     real_v2 = retrieval.search_v2
 

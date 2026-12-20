@@ -12,6 +12,10 @@ The content was CONCATENATED rather than discarded: git tags exist for every
 version, but the GitHub releases page only carries 0.3.2 and 0.3.3, so the
 0.3.0 and 0.3.1 notes lived nowhere else. Add new releases at the top.
 
+## 0.5.7.19 — 2026-12-14
+
+- **Usage-aware retrieval, phase 1 (local only, Item 523).** `memory_get`, `memory_hybrid_search` (v1 and v2), `memory_semantic_search` and `multi_query_hybrid_search` now record a batched access increment for the memories they return, in a local-only `memories_access` table (not in `SYNC_TABLES`, so reads never enqueue an outbox row or write D1; D1 and read-only connections/sessions skip tracking). A tracking failure is logged and swallowed. Hybrid ranking (single and multi-query) applies a bounded multiplicative boost from `importance_score` of at most +10%, enough to break near-ties without overriding a clearly more relevant result.
+
 ## 0.5.7.18 — 2026-12-07
 
 - **`GET /api/v1/{store}/health?include=memory_count` adds the store's `memory_count` (Item 446).** The total number of memories, for the clmux sidebar MEMORY row. It is an opt-in extension: the frozen v1 health schema forbids unknown fields, so a request without `include=memory_count` gets exactly the contract's body, warm count or not, and starts no count. With the opt-in (token required as always) the count is computed off the request path: a single-flight background thread attempts it at most once per 60 s per store, and a health call never waits for it. If an attempt fails, the last successful total is still reported until it is 5 minutes old, then the field is dropped; it is also absent for an unknown store or before the first success. The readiness path is unchanged. Runtime note: `contracts/memora-api/v1` is byte-identical and does not list the field or the query parameter; clients must treat `memory_count` as optional, and an older server ignores the parameter.

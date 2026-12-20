@@ -207,6 +207,12 @@ _REFERENCE: Optional[Dict[str, Any]] = None
 _ADDED_COLUMNS: set = set()
 
 
+def _is_cloud_cache_connection(conn) -> bool:
+    from .backends import CloudSQLiteBackend
+
+    return isinstance(getattr(conn, "_backend", None), CloudSQLiteBackend)
+
+
 def schema_pending(conn) -> List[str]:
     """What ensure_schema would still do on this store, read-only ([] when
     the schema is current). ensure_schema only adds -- tables, indexes and
@@ -215,6 +221,7 @@ def schema_pending(conn) -> List[str]:
     so comparing the store with _reference_schema() answers exactly that."""
     ref = _reference_schema()
     d1 = isinstance(conn, D1Connection)
+    cloud_cache = _is_cloud_cache_connection(conn)
     have = {(r[0], r[1]) for r in conn.execute("SELECT type, name FROM sqlite_master").fetchall()}
     pending: List[str] = []
     for typ, name in sorted(ref["objects"]):
@@ -222,6 +229,8 @@ def schema_pending(conn) -> List[str]:
             continue  # _ensure_fts skips D1
         if d1 and name == "api_idempotency":
             continue  # local-only /api/v1 idempotency table (API2)
+        if (d1 or cloud_cache) and name == "memories_access":
+            continue  # local-only usage tracking table (Item 523)
         if (typ, name) not in have:
             pending.append(f"{typ} {name}")
     for table in sorted({t for t, _ in ref["added_columns"]}):
@@ -289,6 +298,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     _ensure_absorb_inflight_table(conn)
     _ensure_import_lease_table(conn)
     _ensure_api_idempotency_table(conn)
+    _ensure_access_tracking_table(conn)
     _ensure_sync_outbox(conn)
 
 
@@ -573,6 +583,25 @@ def _ensure_api_idempotency_table(conn: sqlite3.Connection) -> None:
             lease_until_ms INTEGER,
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.commit()
+
+
+def _ensure_access_tracking_table(conn: sqlite3.Connection) -> None:
+    """Local-only per-memory usage counters (Item 523). Not in SYNC_TABLES,
+    so it has no sync triggers and never creates an outbox row: a read that
+    tracks access stays local and is not replicated to D1. D1 stores keep
+    their schema unchanged and skip local tracking."""
+    if isinstance(conn, D1Connection) or _is_cloud_cache_connection(conn):
+        return
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS memories_access (
+            memory_id INTEGER PRIMARY KEY,
+            access_count INTEGER NOT NULL DEFAULT 0,
+            last_accessed TEXT NOT NULL
         )
         """
     )
