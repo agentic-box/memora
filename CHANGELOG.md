@@ -12,6 +12,10 @@ The content was CONCATENATED rather than discarded: git tags exist for every
 version, but the GitHub releases page only carries 0.3.2 and 0.3.3, so the
 0.3.0 and 0.3.1 notes lived nowhere else. Add new releases at the top.
 
+## Unreleased
+
+- **Embedding endpoint failover (Item 527).** New optional atomic pair `MEMORA_EMBEDDING_FALLBACK_BASE_URL` + `MEMORA_EMBEDDING_FALLBACK_API_KEY` (both set and non-empty, or neither; unset leaves behaviour unchanged). With a fallback configured, the primary uses a short timeout with no SDK retries; a connection error or timeout (never a request-caused 4xx) replays the same single or batch request on the fallback, and the primary is skipped for a brief cool-down before being tried again. A fallback whose returned dimension differs from the primary’s observed or the store’s configured/stored dense dimension is refused with a clear error and no vector is written, so stores cannot mix dimensions. Strict mode and the existing failure behaviour apply after both endpoints fail. Health and the deploy preflight report which endpoint is in use; README documents the configuration.
+
 ## 0.5.7.19 — 2026-12-20
 
 - **Usage-aware retrieval, phase 1 (local only, Item 523).** `memory_get`, `memory_hybrid_search` (v1 and v2), `memory_semantic_search` and `multi_query_hybrid_search` now record a batched access increment for the memories they return, in a local-only `memories_access` table (not in `SYNC_TABLES`, so reads never enqueue an outbox row or write D1; D1 and read-only connections/sessions skip tracking). A tracking failure is logged and swallowed. Hybrid ranking (single and multi-query) applies a bounded multiplicative boost from `importance_score` of at most +10%, enough to break near-ties without overriding a clearly more relevant result.

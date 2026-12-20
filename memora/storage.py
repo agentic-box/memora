@@ -15,6 +15,7 @@ import mimetypes
 import os
 import re
 import sqlite3
+from contextlib import contextmanager
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -41,7 +42,7 @@ from .embeddings import (
     embedding_norm as _embedding_norm,
 )
 from .embeddings import (
-    compute_embeddings_batch as _compute_embeddings_batch,
+    compute_embeddings_batch as _compute_embeddings_batch_impl,
 )
 from .embeddings import (
     delete_embedding as _delete_embedding,
@@ -1943,13 +1944,74 @@ def _upsert_embedding(conn: sqlite3.Connection, memory_id: int, vector: Dict[str
     _record_embedding_model_once(conn, vector, EMBEDDING_MODEL)
 
 
+# Known primary/store dense dimension supplied to the fallback endpoint guard.
+# Set only around calls where a store connection is available; None otherwise.
+_EMBEDDING_EXPECTED_DIM: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar(
+    "memora_embedding_expected_dim", default=None
+)
+
+
+def _stored_embedding_dim(conn: sqlite3.Connection, model: Optional[str] = None) -> Optional[int]:
+    """Stored dense dimension for the current model, only read when a fallback
+    endpoint is configured (the ordinary path pays one env check)."""
+    if not (
+        os.getenv("MEMORA_EMBEDDING_FALLBACK_BASE_URL")
+        or os.getenv("MEMORA_EMBEDDING_FALLBACK_API_KEY")
+    ):
+        return None
+    try:
+        from . import embeddings as _emb
+        current_model = model or EMBEDDING_MODEL
+        stored = _emb.get_stored_embedding_model(conn)
+        dim = _emb.stored_embedding_dimension(stored, current_model)
+        if dim is not None:
+            return dim
+        if stored is None:
+            vec = _emb.sample_embedding_vector(conn)
+            if vec:
+                rep = _emb._vector_representation(vec)
+                if rep.startswith("dense:"):
+                    return int(rep.split(":", 1)[1])
+    except Exception:
+        return None
+    return None
+
+
+@contextmanager
+def _embedding_expected_dim_scope(conn: sqlite3.Connection, model: Optional[str] = None):
+    token = _EMBEDDING_EXPECTED_DIM.set(_stored_embedding_dim(conn, model))
+    try:
+        yield
+    finally:
+        _EMBEDDING_EXPECTED_DIM.reset(token)
+
+
 def _compute_embedding(
     content: str,
     metadata: Optional[Dict[str, Any]],
     tags: List[str],
 ) -> Dict[str, float]:
     """Compute embedding using configured backend."""
-    return _compute_embedding_impl(content, metadata, tags, EMBEDDING_MODEL)
+    expected_dim = _EMBEDDING_EXPECTED_DIM.get()
+    if expected_dim is None:
+        return _compute_embedding_impl(content, metadata, tags, EMBEDDING_MODEL)
+    return _compute_embedding_impl(
+        content, metadata, tags, EMBEDDING_MODEL, expected_dim=expected_dim
+    )
+
+
+def _compute_embeddings_batch(
+    entries: List[Dict[str, Any]],
+    embedding_model: str = "tfidf",
+) -> List[Dict[str, float]]:
+    """Compute embeddings using configured backend, forwarding the guarded
+    stored dimension when this call runs inside a store scope."""
+    expected_dim = _EMBEDDING_EXPECTED_DIM.get()
+    if expected_dim is None:
+        return _compute_embeddings_batch_impl(entries, embedding_model)
+    return _compute_embeddings_batch_impl(
+        entries, embedding_model, expected_dim=expected_dim
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3002,11 +3064,12 @@ def _search_by_vector_scan(
             continue
 
         if vector is None:
-            vector = _compute_embedding(
-                record["content"],
-                record.get("metadata"),
-                record.get("tags", []),
-            )
+            with _embedding_expected_dim_scope(conn):
+                vector = _compute_embedding(
+                    record["content"],
+                    record.get("metadata"),
+                    record.get("tags", []),
+                )
             _upsert_embedding(conn, memory_id, vector)
 
         score = _cosine_similarity(vector_query, vector)
@@ -3060,7 +3123,8 @@ def _search_by_vector_ids_only(
             tags_json = row["tags"]
             meta = json.loads(metadata_json) if metadata_json else None
             tags = _parse_tags_json(tags_json, memory_id)[0]
-            vector = _compute_embedding(row["content"], meta, tags)
+            with _embedding_expected_dim_scope(conn):
+                vector = _compute_embedding(row["content"], meta, tags)
             _upsert_embedding(conn, memory_id, vector)
 
         score = _cosine_similarity(vector_query, vector)
@@ -3360,7 +3424,8 @@ def _repair_corpus_embeddings(
             # could create its duplicate -- the exact "zero recall risk (for
             # the snapshot's corpus)" claim this change exists to keep. So we never score against a
             # knowingly incomplete corpus.
-            vector = _compute_embedding(row["content"], meta, tags)
+            with _embedding_expected_dim_scope(conn):
+                vector = _compute_embedding(row["content"], meta, tags)
             # Upsert ALWAYS, even for a genuinely empty result, so it becomes
             # a certified-empty marker (representation='empty',
             # encoding_source='python') that the loader recognises -- otherwise
@@ -4000,11 +4065,12 @@ def _update_crossrefs_for_memory(
             record = get_memory(conn, memory_id)
             if record is None:
                 return []
-            vector = _compute_embedding(
-                record["content"],
-                record.get("metadata"),
-                record.get("tags", []),
-            )
+            with _embedding_expected_dim_scope(conn):
+                vector = _compute_embedding(
+                    record["content"],
+                    record.get("metadata"),
+                    record.get("tags", []),
+                )
             _upsert_embedding(conn, memory_id, vector)
 
     if corpus is not None:
@@ -5699,7 +5765,8 @@ def rebuild_crossrefs(conn: sqlite3.Connection, *, fence: Optional[Any] = None) 
                 tags_json = None
             tags = json.loads(tags_json) if tags_json else []
             content = row["content"]
-            vector = _compute_embedding(content, metadata, tags)
+            with _embedding_expected_dim_scope(conn):
+                vector = _compute_embedding(content, metadata, tags)
             if fence is not None:
                 fence()
             _upsert_embedding(conn, memory_id, vector)
@@ -5901,7 +5968,8 @@ def add_memory(
             # No network under the write lock (plan §3): a caller inside
             # store_write precomputes every vector (absorb, import do).
             raise RuntimeError("add_memory inside store_write needs a precomputed embedding")
-        vector = _compute_embedding(content, prepared_for_embed, validated_tags)
+        with _embedding_expected_dim_scope(conn):
+            vector = _compute_embedding(content, prepared_for_embed, validated_tags)
     if not vector:
         raise ValueError("embedding is empty; refusing to create memory without a vector")
 
@@ -6066,10 +6134,11 @@ def add_memories(
         return []
 
     # Batch compute embeddings (single API call for OpenAI instead of N calls)
-    embeddings = _compute_embeddings_batch(
-        [{"content": r["content"], "metadata": r["prepared_metadata"], "tags": r["validated_tags"]} for r in rows],
-        EMBEDDING_MODEL,
-    )
+    with _embedding_expected_dim_scope(conn):
+        embeddings = _compute_embeddings_batch(
+            [{"content": r["content"], "metadata": r["prepared_metadata"], "tags": r["validated_tags"]} for r in rows],
+            EMBEDDING_MODEL,
+        )
     if len(embeddings) != len(rows) or any(not vector for vector in embeddings):
         raise ValueError("embedding is empty; refusing durable batch write")
 
@@ -7203,7 +7272,8 @@ def _absorb_phase1_prepare_batch(
 
     # Search for similar existing memories.
     with absorb_phase("embeddings"):
-        vectors = _absorb_fact_vectors([f for _, f in to_embed]) if to_embed else []
+        with _embedding_expected_dim_scope(conn):
+            vectors = _absorb_fact_vectors([f for _, f in to_embed]) if to_embed else []
     searched: List[Tuple[int, str, Dict[str, float], Optional[List[Tuple[int, float]]]]] = []
     for (i, fact), vector in zip(to_embed, vectors):
         if isinstance(vector, BaseException):
@@ -8029,9 +8099,10 @@ def _absorb_memory_impl(
     # reused here: they embed the bare fact, these embed content + merged_meta
     # (always non-empty: source, confidence) + tags, a different text.
     with absorb_phase("embeddings"):
-        vectors = _compute_embeddings_many(
-            [(job["content"], merged_meta, job["tags"] or []) for job in phase3_jobs]
-        )
+        with _embedding_expected_dim_scope(conn):
+            vectors = _compute_embeddings_many(
+                [(job["content"], merged_meta, job["tags"] or []) for job in phase3_jobs]
+            )
     for job, vector in zip(phase3_jobs, vectors):
         job["vector"] = vector
         if not job["vector"]:
@@ -8956,7 +9027,8 @@ def update_memory(
         # D1 makes the content UPDATE durable immediately. Validate the new
         # embedding before that statement so an empty vector cannot leave a
         # migrated store permanently unrebuildable.
-        vector = _compute_embedding(new_content, new_metadata, new_tags)
+        with _embedding_expected_dim_scope(conn):
+            vector = _compute_embedding(new_content, new_metadata, new_tags)
         if not vector:
             raise ValueError("embedding is empty; refusing to update memory without a vector")
 
@@ -9855,7 +9927,8 @@ def semantic_search(
         _EMBEDDING_MODEL_UNRECORDED.pop(effective_database_name() or "(default)", None)
 
     with absorb_phase("query_embedding"):
-        vector_query = _query_embedding(query)
+        with _embedding_expected_dim_scope(conn):
+            vector_query = _query_embedding(query)
     if not vector_query:
         return []
     want_dim = integrity.get("unrecorded_dimension")
@@ -10839,7 +10912,8 @@ def _import_memories_body(conn, data, strategy, lease: Optional["_ImportLease"])
             tags_json = json.dumps(validated_tags, ensure_ascii=False)
             # Compute before any write so an unembeddable import never leaves
             # a content row without its required vector.
-            vector = _compute_embedding(content, prepared_metadata, validated_tags)
+            with _embedding_expected_dim_scope(conn):
+                vector = _compute_embedding(content, prepared_metadata, validated_tags)
             if not vector:
                 raise ValueError("embedding is empty; refusing durable import write")
             prepared_rows.append((content, metadata_json, tags_json, created_at, vector))

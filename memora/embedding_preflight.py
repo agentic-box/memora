@@ -170,7 +170,14 @@ def run(current_model: Optional[str] = None, registry: Optional[Dict[str, str]] 
             if conn is not None:
                 conn.close()
             storage.CURRENT_DB.reset(token)
-    return {"ok": all(s["ok"] for s in stores.values()), "model": current_model, "stores": stores}
+    from .embeddings import embedding_endpoint_status
+
+    return {
+        "ok": all(s["ok"] for s in stores.values()),
+        "model": current_model,
+        "stores": stores,
+        "embedding_endpoint": embedding_endpoint_status(),
+    }
 
 
 def main() -> int:

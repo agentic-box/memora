@@ -317,6 +317,8 @@ Add to `~/.codex/config.toml`:
 | `SENTENCE_TRANSFORMERS_MODEL` | Model for sentence-transformers (default: `all-MiniLM-L6-v2`)        |
 | `MEMORA_EMBEDDING_API_KEY` | Embedding provider API key (atomic with base URL — see below)           |
 | `MEMORA_EMBEDDING_BASE_URL` | Embedding provider base URL (atomic with API key — see below)          |
+| `MEMORA_EMBEDDING_FALLBACK_API_KEY` | Optional fallback embedding provider API key (atomic with its base URL — see below) |
+| `MEMORA_EMBEDDING_FALLBACK_BASE_URL` | Optional fallback embedding provider base URL (atomic with its API key) |
 | `MEMORA_EMBEDDING_STRICT` | **Recommend `1`.** Fail hard on embedding errors instead of silent TF-IDF. Without it a broken endpoint keeps answering while every vector becomes a keyword bag (how 756 memories degraded unnoticed). |
 | `OPENAI_API_KEY`       | **LLM only** (dedup/chat) when `MEMORA_EMBEDDING_*` is set. Embeddings fall back to this key only if **both** `MEMORA_EMBEDDING_API_KEY` and `MEMORA_EMBEDDING_BASE_URL` are unset |
 | `OPENAI_BASE_URL`      | **LLM** base URL (OpenRouter, Azure, etc.). Same atomic fallback rule as the key — not an embeddings URL when you use a split config |
@@ -570,6 +572,8 @@ Memora supports three embedding backends:
 | Fallback | If **both** `MEMORA_EMBEDDING_*` are unset, embeddings use the full `OPENAI_*` pair |
 
 A partial split (only one `MEMORA_EMBEDDING_*` set) is **rejected** so one provider’s secret is never sent to another host.
+
+**Optional fallback endpoint.** Set both `MEMORA_EMBEDDING_FALLBACK_BASE_URL` and `MEMORA_EMBEDDING_FALLBACK_API_KEY` to survive the primary host being unreachable. The two fallback variables follow the same atomic-pair rule: both set and non-empty, or neither; a partial fallback pair is rejected. When unset, behaviour is unchanged. When set, the primary uses a short timeout with no SDK retries; on a connection error or timeout (not a 4xx caused by the request) the same single or batch request is sent to the fallback, and the primary is skipped for a brief cool-down before it is tried again. The fallback must serve the same model and vector dimension: if its returned dimension differs from the primary’s observed or the store’s configured/stored dense dimension, the call fails with a dimension-mismatch error and no vector is written, so dense stores never mix dimensions. Strict mode and the existing failure behaviour still apply after both endpoints fail. `/health`, `/health/db` (authorised detail) and `python -m memora.embedding_preflight` report which embedding endpoint is in use. The SDK’s own 90s timeout/retry still applies when no fallback is configured, and to the fallback endpoint itself.
 
 **Trap — OpenRouter has no embeddings endpoint.** OpenRouter’s catalogue is chat/multimodal only (no embedding models). Do **not** point the embedding path at OpenRouter via `OPENAI_BASE_URL` (or a MEMORA base URL). That combination 404s every embed call; without `MEMORA_EMBEDDING_STRICT=1` Memora falls back to TF-IDF and keeps answering, so the store fills with keyword bags while looking healthy. OpenRouter remains fine for the **LLM** only.
 

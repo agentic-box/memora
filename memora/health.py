@@ -147,10 +147,17 @@ _generation = 0
 
 def liveness_payload() -> Dict[str, Any]:
     """Is the process serving? Never touches a database, never blocks."""
+    from .embeddings import embedding_endpoint_status
+
+    endpoint = embedding_endpoint_status()
     return {
         "status": "ok",
         "version": memora_version,
         "uptime_seconds": round(time.monotonic() - _PROCESS_START, 1),
+        "embedding_endpoint": {
+            "in_use": endpoint.get("in_use"),
+            "fallback_configured": endpoint.get("fallback_configured", False),
+        },
     }
 
 
@@ -317,11 +324,14 @@ def _probe_all(names) -> Dict[str, Dict[str, Any]]:
 
 
 def _build_snapshot() -> Dict[str, Any]:
+    from .embeddings import embedding_endpoint_status
+
     try:
         registry = database_registry()
         default = default_database_name()
     except DatabaseRegistryError as exc:
-        return {"status": "error", "message": str(exc), "databases": {}, "default_database": None}
+        return {"status": "error", "message": str(exc), "databases": {}, "default_database": None,
+                "embedding_endpoint": embedding_endpoint_status()}
 
     names = sorted(registry) if registry else [None]
     result = _probe_all(names)
@@ -332,6 +342,7 @@ def _build_snapshot() -> Dict[str, Any]:
         "default_database": default,
         "degraded": degraded,
         "databases": result,
+        "embedding_endpoint": embedding_endpoint_status(),
     }
 
 

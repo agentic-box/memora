@@ -8,6 +8,8 @@ import math
 import os
 import re
 import sqlite3
+import threading
+import time
 from collections import Counter
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -61,6 +63,9 @@ def _strict_raise(backend: str, exc: BaseException) -> None:
     Includes endpoint hint so operators see a provider outage, not an internal bug (N6).
     """
     endpoint = os.getenv("MEMORA_EMBEDDING_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "(default host)"
+    fallback_endpoint = os.getenv("MEMORA_EMBEDDING_FALLBACK_BASE_URL")
+    if fallback_endpoint:
+        endpoint = f"{endpoint} (fallback={fallback_endpoint})"
     model = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
     raise EmbeddingStrictError(
         f"MEMORA_EMBEDDING_STRICT=1 hard-stop (no TF-IDF fallback): "
@@ -187,26 +192,23 @@ def _key_fingerprint(api_key: str) -> str:
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
 
 
-def resolve_embedding_credentials(
+# Failover tuning: a dead primary must not stall every call, and a brief
+# cool-down stops each call re-probing a host already known to be down.
+_PRIMARY_FAILOVER_TIMEOUT_SECONDS = 3.0
+_FALLBACK_PRIMARY_COOLDOWN_SECONDS = 30.0
+
+# Process-global failover state, keyed by the primary endpoint identity (never
+# the raw key). _clock is a hook for tests and monotonic in production.
+_clock = time.monotonic
+_failover_lock = threading.Lock()
+_primary_cooldown_until: Dict[str, float] = {}
+_primary_observed_dimensions: Dict[str, int] = {}
+
+
+def _resolve_primary_credentials(
     env: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, str]:
-    """Resolve embedding API credentials as an ATOMIC provider pair (N1).
-
-    Rules:
-    - Fall back to the OPENAI_* pair only when BOTH MEMORA_EMBEDDING_API_KEY and
-      MEMORA_EMBEDDING_BASE_URL are wholly ABSENT from the environment.
-    - If EITHER MEMORA_* var is present (including empty string), do NOT borrow
-      the missing field from OPENAI_* — that would send one provider's secret
-      to another provider's host (credential disclosure).
-    - When the MEMORA_* pair is selected, both values must be non-empty.
-    - When the OPENAI_* pair is selected, the key must be non-empty; base_url
-      may be empty only to mean the SDK default host — we still pass base_url
-      explicitly when set so the SDK cannot silently pick up a different
-      OPENAI_BASE_URL after we intended a split config.
-
-    Returns (api_key, base_url). base_url may be "" for the default OpenAI host
-    only on the OPENAI_* path. Raises EmbeddingCredentialError on incomplete pairs.
-    """
+    """Resolve the primary embedding API credentials as an ATOMIC pair (N1)."""
     e = env if env is not None else os.environ
     mem_key_set = "MEMORA_EMBEDDING_API_KEY" in e
     mem_base_set = "MEMORA_EMBEDDING_BASE_URL" in e
@@ -244,20 +246,83 @@ def resolve_embedding_credentials(
     return str(key), str(base)
 
 
+def resolve_embedding_fallback_credentials(
+    env: Optional[Dict[str, str]] = None,
+) -> Optional[Tuple[str, str]]:
+    """Resolve the optional fallback endpoint pair, applying the same atomic
+    rule as the primary: both variables set and non-empty, or neither set.
+    A partial or blank pair is rejected rather than borrowed from anywhere."""
+    e = env if env is not None else os.environ
+    key_set = "MEMORA_EMBEDDING_FALLBACK_API_KEY" in e
+    base_set = "MEMORA_EMBEDDING_FALLBACK_BASE_URL" in e
+    if not (key_set or base_set):
+        return None
+    missing = []
+    if not key_set:
+        missing.append("MEMORA_EMBEDDING_FALLBACK_API_KEY is unset")
+    if not base_set:
+        missing.append("MEMORA_EMBEDDING_FALLBACK_BASE_URL is unset")
+    key = e.get("MEMORA_EMBEDDING_FALLBACK_API_KEY", "") if key_set else ""
+    base = e.get("MEMORA_EMBEDDING_FALLBACK_BASE_URL", "") if base_set else ""
+    blanks = []
+    if key_set and not str(key).strip():
+        blanks.append("MEMORA_EMBEDDING_FALLBACK_API_KEY is empty")
+    if base_set and not str(base).strip():
+        blanks.append("MEMORA_EMBEDDING_FALLBACK_BASE_URL is empty")
+    if missing or blanks:
+        raise EmbeddingCredentialError(
+            "incomplete MEMORA_EMBEDDING_FALLBACK_* pair (atomic credentials): "
+            + "; ".join(missing + blanks)
+        )
+    return str(key), str(base)
+
+
+def resolve_embedding_credentials(
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str]:
+    """Resolve embedding API credentials as an ATOMIC provider pair (N1).
+
+    Rules:
+    - Fall back to the OPENAI_* pair only when BOTH MEMORA_EMBEDDING_API_KEY and
+      MEMORA_EMBEDDING_BASE_URL are wholly ABSENT from the environment.
+    - If EITHER MEMORA_* var is present (including empty string), do NOT borrow
+      the missing field from OPENAI_* — that would send one provider's secret
+      to another provider's host (credential disclosure).
+    - When the MEMORA_* pair is selected, both values must be non-empty.
+    - When the OPENAI_* pair is selected, the key must be non-empty; base_url
+      may be empty only to mean the SDK default host — we still pass base_url
+      explicitly when set so the SDK cannot silently pick up a different
+      OPENAI_BASE_URL after we intended a split config.
+    - The optional fallback pair is validated with the same atomic rule.
+
+    Returns (api_key, base_url). base_url may be "" for the default OpenAI host
+    only on the OPENAI_* path. Raises EmbeddingCredentialError on incomplete pairs.
+    """
+    key, base = _resolve_primary_credentials(env)
+    resolve_embedding_fallback_credentials(env)
+    return key, base
+
+
 def _embedding_credentials() -> Tuple[str, str]:
     """Credentials for the EMBEDDING endpoint (atomic pair). See resolve_embedding_credentials."""
     return resolve_embedding_credentials()
 
 
-def _openai_client_kwargs(api_key: str, base_url: str) -> Dict[str, Any]:
+def _openai_client_kwargs(
+    api_key: str,
+    base_url: str,
+    *,
+    timeout: float = _EMBEDDING_REQUEST_TIMEOUT_SECONDS,
+    max_retries: int = _EMBEDDING_MAX_RETRIES,
+) -> Dict[str, Any]:
     """Build OpenAI() kwargs. Always pass base_url when non-empty so the SDK
     cannot recover a different host from process env after a split config."""
     # At most two 90s attempts remain comfortably below the 300s rebuild
     # heartbeat lease. This avoids a provider call making its own owner stale.
     kwargs: Dict[str, Any] = {
         "api_key": api_key,
-        "timeout": _EMBEDDING_REQUEST_TIMEOUT_SECONDS,
-        "max_retries": _EMBEDDING_MAX_RETRIES,
+        "timeout": timeout,
+        "max_retries": max_retries,
     }
     if base_url and str(base_url).strip():
         kwargs["base_url"] = str(base_url).strip()
@@ -265,13 +330,177 @@ def _openai_client_kwargs(api_key: str, base_url: str) -> Dict[str, Any]:
 
 
 def _embedding_client(openai_module):
-    """Build (and cache) the embedding client keyed by credential fingerprint (N3)."""
+    """Build (and cache) the primary embedding client keyed by credential fingerprint (N3)."""
     api_key, base_url = _embedding_credentials()
+    fallback = resolve_embedding_fallback_credentials()
+    timeout = _PRIMARY_FAILOVER_TIMEOUT_SECONDS if fallback else _EMBEDDING_REQUEST_TIMEOUT_SECONDS
+    max_retries = 0 if fallback else _EMBEDDING_MAX_RETRIES
     cache_key = f"openai_client:{base_url}:{_key_fingerprint(api_key)}"
+    if cache_key not in _embedding_model_cache:
+        kwargs = _openai_client_kwargs(
+            api_key, base_url, timeout=timeout, max_retries=max_retries
+        )
+        _embedding_model_cache[cache_key] = openai_module.OpenAI(**kwargs)
+    return _embedding_model_cache[cache_key]
+
+
+def _embedding_fallback_client(openai_module):
+    """Build (and cache) the fallback embedding client, never sharing the
+    primary's cache slot (distinct base URL / key fingerprint)."""
+    fallback = resolve_embedding_fallback_credentials()
+    if fallback is None:
+        raise EmbeddingCredentialError("no fallback embedding endpoint configured")
+    api_key, base_url = fallback
+    cache_key = f"openai_fallback_client:{base_url}:{_key_fingerprint(api_key)}"
     if cache_key not in _embedding_model_cache:
         kwargs = _openai_client_kwargs(api_key, base_url)
         _embedding_model_cache[cache_key] = openai_module.OpenAI(**kwargs)
     return _embedding_model_cache[cache_key]
+
+
+def _primary_endpoint_key(api_key: str, base_url: str, model_name: str) -> str:
+    return f"{base_url}|{_key_fingerprint(api_key)}|{model_name}"
+
+
+def _primary_in_cooldown(primary_id: str) -> bool:
+    with _failover_lock:
+        return _clock() < _primary_cooldown_until.get(primary_id, 0.0)
+
+
+def _mark_primary_down(primary_id: str) -> None:
+    with _failover_lock:
+        _primary_cooldown_until[primary_id] = _clock() + _FALLBACK_PRIMARY_COOLDOWN_SECONDS
+
+
+def _mark_primary_ok(primary_id: str) -> None:
+    with _failover_lock:
+        _primary_cooldown_until.pop(primary_id, None)
+
+
+def _record_primary_dimension(primary_id: str, dim: int) -> None:
+    with _failover_lock:
+        _primary_observed_dimensions[primary_id] = dim
+
+
+def _is_connection_or_timeout(exc: BaseException) -> bool:
+    """True for transport failures that a second endpoint can cure. A 4xx
+    caused by the request itself is never replayed elsewhere."""
+    seen = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        status = getattr(cur, "status_code", None)
+        if isinstance(status, int) and 400 <= status < 500:
+            return False
+        if isinstance(cur, (TimeoutError, ConnectionError, OSError)):
+            return True
+        name = type(cur).__name__.lower()
+        if "timeout" in name or (
+            "connection" in name or "connect" in name or "transport" in name
+        ):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _check_fallback_dimension(
+    dim: int,
+    *,
+    expected_dim: Optional[int],
+    primary_id: str,
+) -> None:
+    """Refuse a fallback vector whose dimension differs from the primary's
+    observed or configured/stored dimension: mixing dimensions corrupts cosine
+    similarity silently, so this is a hard failure before any write."""
+    expected: Set[int] = set()
+    if expected_dim is not None:
+        expected.add(int(expected_dim))
+    with _failover_lock:
+        observed = _primary_observed_dimensions.get(primary_id)
+    if observed is not None:
+        expected.add(int(observed))
+    for want in sorted(expected):
+        if dim != want:
+            raise ValueError(
+                f"fallback embedding dimension mismatch: fallback returned dense:{dim}, "
+                f"expected dense:{want} from the primary configured/stored dimension; "
+                f"refusing to use the fallback endpoint"
+            )
+
+
+def _request_embeddings(openai_module, input_value: Any, model_name: str):
+    """Send one embeddings request to the primary, or to the fallback on a
+    primary connection error/timeout (or while the primary is in cool-down).
+    Returns (response, endpoint_role, primary_endpoint_id)."""
+    primary_key, primary_base = _resolve_primary_credentials()
+    fallback = resolve_embedding_fallback_credentials()
+    primary_id = _primary_endpoint_key(primary_key, primary_base, model_name)
+
+    if fallback is not None and _primary_in_cooldown(primary_id):
+        client = _embedding_fallback_client(openai_module)
+        response = client.embeddings.create(input=input_value, model=model_name)
+        return response, "fallback", primary_id
+
+    client = _embedding_client(openai_module)
+    try:
+        response = client.embeddings.create(input=input_value, model=model_name)
+    except Exception as exc:
+        if not _is_connection_or_timeout(exc):
+            raise
+        _mark_primary_down(primary_id)
+        if fallback is None:
+            raise
+        _logger.warning(
+            "memora.embeddings: primary embedding endpoint failed (%s: %s); "
+            "using fallback endpoint for %ss",
+            type(exc).__name__, exc, _FALLBACK_PRIMARY_COOLDOWN_SECONDS,
+        )
+        try:
+            fb_client = _embedding_fallback_client(openai_module)
+            response = fb_client.embeddings.create(input=input_value, model=model_name)
+        except Exception as fallback_exc:
+            raise RuntimeError(
+                f"primary embedding endpoint failed ({type(exc).__name__}: {exc}); "
+                f"fallback embedding endpoint failed "
+                f"({type(fallback_exc).__name__}: {fallback_exc})"
+            ) from fallback_exc
+        return response, "fallback", primary_id
+
+    _mark_primary_ok(primary_id)
+    return response, "primary", primary_id
+
+
+def embedding_endpoint_status(env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Which embedding endpoint is configured/in use, without secrets. Used
+    by health and the deploy preflight. Never raises on bad config."""
+    e = env if env is not None else os.environ
+    status: Dict[str, Any] = {
+        "primary_base_url": None,
+        "fallback_base_url": None,
+        "fallback_configured": False,
+        "in_use": "unconfigured",
+    }
+    try:
+        primary_key, primary_base = _resolve_primary_credentials(e)
+        fallback = resolve_embedding_fallback_credentials(e)
+    except EmbeddingCredentialError as exc:
+        status["error"] = str(exc)
+        return status
+    status["primary_base_url"] = primary_base or "(default)"
+    model_name = e.get("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
+    primary_id = _primary_endpoint_key(primary_key, primary_base, model_name)
+    if fallback is not None:
+        status["fallback_configured"] = True
+        status["fallback_base_url"] = fallback[1]
+    with _failover_lock:
+        until = _primary_cooldown_until.get(primary_id, 0.0)
+    remaining = until - _clock()
+    if fallback is not None and remaining > 0:
+        status["in_use"] = "fallback"
+        status["primary_cooldown_seconds"] = round(remaining, 1)
+    else:
+        status["in_use"] = "primary"
+    return status
 
 
 # ---------------------------------------------------------------------------
@@ -358,13 +587,16 @@ def parse_openai_embeddings_response(
 
 
 
-def _compute_embedding_openai(text: str) -> Dict[str, float]:
-    """Use OpenAI embeddings API (single input)."""
+def _compute_embedding_openai(
+    text: str, *, expected_dim: Optional[int] = None
+) -> Dict[str, float]:
+    """Use OpenAI embeddings API (single input), failing over to the optional
+    second endpoint on a primary connection error/timeout."""
     try:
         import openai
 
         try:
-            api_key, base_url = _embedding_credentials()
+            _embedding_credentials()
         except EmbeddingCredentialError as exc:
             if _strict_mode():
                 raise EmbeddingStrictError(
@@ -376,17 +608,17 @@ def _compute_embedding_openai(text: str) -> Dict[str, float]:
                 f"refusing TF-IDF substitute for dense backend"
             ) from exc
 
-        # Construct client only after credentials resolved (N1: fail before construct).
-        client = _embedding_client(openai)
         # Default is OpenAI's small model; Cloudflare / other hosts need OPENAI_EMBEDDING_MODEL
         # set explicitly (e.g. @cf/baai/bge-m3). A wrong default 404s on non-OpenAI endpoints.
         model_name = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
 
-        response = client.embeddings.create(
-            input=text,
-            model=model_name,
-        )
-        vectors, _dim = parse_openai_embeddings_response(response, expected_n=1)
+        # Construct the client only after credentials resolved (N1: fail before construct).
+        response, endpoint, primary_id = _request_embeddings(openai, text, model_name)
+        vectors, dim = parse_openai_embeddings_response(response, expected_n=1)
+        if endpoint == "primary":
+            _record_primary_dimension(primary_id, dim)
+        else:
+            _check_fallback_dimension(dim, expected_dim=expected_dim, primary_id=primary_id)
         return vectors[0]
 
     except ImportError as exc:
@@ -417,8 +649,14 @@ def compute_embedding(
     metadata: Optional[Dict[str, Any]],
     tags: List[str],
     embedding_model: str = "tfidf",
+    *,
+    expected_dim: Optional[int] = None,
 ) -> Dict[str, float]:
-    """Compute embedding using configured backend."""
+    """Compute embedding using configured backend.
+
+    expected_dim is the store's/primary's known dense dimension, used to
+    refuse a fallback endpoint that would mix vector dimensions.
+    """
     text = _get_embedding_text(content, metadata, tags)
 
     if embedding_model not in _KNOWN_BACKENDS:
@@ -438,7 +676,9 @@ def compute_embedding(
     if embedding_model == "sentence-transformers":
         return _compute_embedding_sentence_transformers(text)
     elif embedding_model == "openai":
-        return _compute_embedding_openai(text)
+        if expected_dim is None:
+            return _compute_embedding_openai(text)
+        return _compute_embedding_openai(text, expected_dim=expected_dim)
     else:
         return _compute_embedding_tfidf(text)
 
@@ -446,6 +686,8 @@ def compute_embedding(
 def compute_embeddings_batch(
     entries: List[Dict[str, Any]],
     embedding_model: str = "tfidf",
+    *,
+    expected_dim: Optional[int] = None,
 ) -> List[Dict[str, float]]:
     """Compute embeddings for multiple entries in a single batch API call.
 
@@ -484,7 +726,9 @@ def compute_embeddings_batch(
     ]
 
     if embedding_model == "openai":
-        return _compute_embeddings_openai_batch(texts)
+        if expected_dim is None:
+            return _compute_embeddings_openai_batch(texts)
+        return _compute_embeddings_openai_batch(texts, expected_dim=expected_dim)
     else:
         # For non-OpenAI backends, fall back to sequential
         return [
@@ -495,7 +739,9 @@ def compute_embeddings_batch(
         ]
 
 
-def _compute_embeddings_openai_batch(texts: List[str]) -> List[Dict[str, float]]:
+def _compute_embeddings_openai_batch(
+    texts: List[str], *, expected_dim: Optional[int] = None
+) -> List[Dict[str, float]]:
     """Batch OpenAI embedding computation with chunking and validated responses.
 
     Dense backend policy: on any failure, FAIL THE CALL (never TF-IDF substitute).
@@ -517,7 +763,6 @@ def _compute_embeddings_openai_batch(texts: List[str]) -> List[Dict[str, float]]
                 f"refusing TF-IDF substitute for dense backend"
             ) from exc
 
-        client = _embedding_client(openai)
         # See single-path note: override OPENAI_EMBEDDING_MODEL for non-OpenAI hosts.
         model_name = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
 
@@ -528,7 +773,9 @@ def _compute_embeddings_openai_batch(texts: List[str]) -> List[Dict[str, float]]
         for i in range(0, len(texts), max_chunk):
             chunk = texts[i : i + max_chunk]
             try:
-                response = client.embeddings.create(input=chunk, model=model_name)
+                response, endpoint, primary_id = _request_embeddings(
+                    openai, chunk, model_name
+                )
                 chunk_vecs, chunk_dim = parse_openai_embeddings_response(
                     response,
                     expected_n=len(chunk),
@@ -540,6 +787,12 @@ def _compute_embeddings_openai_batch(texts: List[str]) -> List[Dict[str, float]]
                     raise ValueError(
                         f"embeddings dimension inconsistency across batch chunks: "
                         f"chunk starting at {i} has d={chunk_dim}, call expected d={call_dim}"
+                    )
+                if endpoint == "primary":
+                    _record_primary_dimension(primary_id, chunk_dim)
+                else:
+                    _check_fallback_dimension(
+                        chunk_dim, expected_dim=expected_dim, primary_id=primary_id
                     )
                 all_results.extend(chunk_vecs)
             except Exception as chunk_exc:
@@ -1249,6 +1502,26 @@ def unrecorded_compatibility(reps: Dict[str, int], current_model: str) -> Tuple[
     return False, None, f"unknown backend {current_model!r}"
 
 
+def stored_embedding_dimension(stored: Optional[str], current_model: str) -> Optional[int]:
+    """The stored dense dimension when the stored fingerprint names the same
+    backend+model as the current configuration; None when absent or a
+    different model (an explicit rebuild may legitimately change it)."""
+    if not stored or "|" not in stored:
+        return None
+    parts = normalize_fingerprint(stored).split("|")  # type: ignore[union-attr]
+    if len(parts) != 3:
+        return None
+    current_parts = current_embedding_fingerprint(current_model).split("|")
+    if parts[:2] != current_parts[:2]:
+        return None
+    if not parts[2].startswith("dense:"):
+        return None
+    try:
+        return int(parts[2].split(":", 1)[1])
+    except (ValueError, IndexError):
+        return None
+
+
 def normalize_fingerprint(fp: Optional[str]) -> Optional[str]:
     """backend|model|repr. A stamp written before E1 carries the endpoint
     host as a third field (backend|model|host|repr): the host is dropped, so
@@ -1624,7 +1897,15 @@ def rebuild_all_embeddings(conn: sqlite3.Connection, embedding_model: str) -> in
         # for every backend (raises EmbeddingStrictError, never substitutes
         # TF-IDF, under MEMORA_EMBEDDING_STRICT=1) — same contract this loop
         # relied on from compute_embedding() per row.
-        vectors = compute_embeddings_batch(entries, embedding_model)
+        expected_dim = stored_embedding_dimension(
+            get_stored_embedding_model(conn), embedding_model
+        )
+        if expected_dim is None:
+            vectors = compute_embeddings_batch(entries, embedding_model)
+        else:
+            vectors = compute_embeddings_batch(
+                entries, embedding_model, expected_dim=expected_dim
+            )
         # Fence again BEFORE writing, same as the old per-row fence before
         # upsert_embedding().
         _assert_rebuild_lease_owner(conn, lease_owner)

@@ -27,6 +27,8 @@ import memora.embeddings as emb
 _EMBED_ENV = (
     "MEMORA_EMBEDDING_API_KEY",
     "MEMORA_EMBEDDING_BASE_URL",
+    "MEMORA_EMBEDDING_FALLBACK_API_KEY",
+    "MEMORA_EMBEDDING_FALLBACK_BASE_URL",
     "MEMORA_EMBEDDING_STRICT",
     "MEMORA_EMBEDDING_MODEL",
     "OPENAI_API_KEY",
@@ -42,12 +44,16 @@ def _clean_embedding_state(monkeypatch):
     emb._embedding_model_cache.clear()
     emb._warned_backends.clear()
     emb._integrity_check_cache.clear()
+    emb._primary_cooldown_until.clear()
+    emb._primary_observed_dimensions.clear()
     for var in _EMBED_ENV:
         monkeypatch.delenv(var, raising=False)
     yield
     emb._embedding_model_cache.clear()
     emb._warned_backends.clear()
     emb._integrity_check_cache.clear()
+    emb._primary_cooldown_until.clear()
+    emb._primary_observed_dimensions.clear()
 
 
 class _EmbItem:
@@ -1531,3 +1537,241 @@ def test_parse_result_count_equals_input():
     assert len(r) == 3
     assert dim == 2
     assert list(r[0].keys()) == ["0", "1"]
+
+
+# ---------------------------------------------------------------------------
+# Item 527 — optional embedding endpoint failover
+# ---------------------------------------------------------------------------
+
+_PRIMARY_URL = "https://primary.embed.example/v1"
+_FALLBACK_URL = "https://fallback.embed.example/v1"
+
+
+def _set_primary_and_fallback(monkeypatch):
+    monkeypatch.setenv("MEMORA_EMBEDDING_API_KEY", "primary-key")
+    monkeypatch.setenv("MEMORA_EMBEDDING_BASE_URL", _PRIMARY_URL)
+    monkeypatch.setenv("MEMORA_EMBEDDING_FALLBACK_API_KEY", "fallback-key")
+    monkeypatch.setenv("MEMORA_EMBEDDING_FALLBACK_BASE_URL", _FALLBACK_URL)
+
+
+class _RoutingOpenAI:
+    """Fake OpenAI module whose per-endpoint responses are queued by base_url."""
+
+    def __init__(self, responses, calls):
+        self._responses = responses
+        self._calls = calls
+
+    def install(self, monkeypatch):
+        routing = self
+
+        class Fake:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.embeddings = types.SimpleNamespace(create=self._create)
+                routing.instances.append(self)
+
+            def _create(self, **kwargs):
+                base = self.kwargs.get("base_url", "")
+                routing.calls.append((base, kwargs))
+                queue = routing.responses.setdefault(base, [])
+                if not queue:
+                    raise RuntimeError(f"no queued response for {base}")
+                item = queue.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+        routing.instances = []
+        mod = types.ModuleType("openai")
+        mod.OpenAI = Fake
+        monkeypatch.setitem(__import__("sys").modules, "openai", mod)
+        return routing
+
+
+def _routing(monkeypatch, responses):
+    calls = []
+    return _RoutingOpenAI(responses, calls).install(monkeypatch)
+
+
+def test_527_unset_fallback_keeps_existing_client_and_failure(monkeypatch):
+    monkeypatch.setenv("MEMORA_EMBEDDING_API_KEY", "k")
+    monkeypatch.setenv("MEMORA_EMBEDDING_BASE_URL", _PRIMARY_URL)
+    r = _routing(monkeypatch, {_PRIMARY_URL: [ConnectionError("dead host")]})
+    client = emb._embedding_client(__import__("openai"))
+    assert client.kwargs == {
+        "api_key": "k",
+        "base_url": _PRIMARY_URL,
+        "timeout": 90.0,
+        "max_retries": 1,
+    }
+    with pytest.raises(emb.EmbeddingProviderError, match="refusing TF-IDF"):
+        emb.compute_embedding("hello", None, [], "openai")
+    assert [base for base, _ in r.calls] == [_PRIMARY_URL]
+    assert emb.resolve_embedding_fallback_credentials() is None
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_527_primary_down_uses_fallback(monkeypatch, batch):
+    _set_primary_and_fallback(monkeypatch)
+    if batch:
+        responses = {
+            _PRIMARY_URL: [ConnectionError("primary off")],
+            _FALLBACK_URL: [_ok_response(2, dim=3)],
+        }
+    else:
+        responses = {
+            _PRIMARY_URL: [TimeoutError("primary timed out")],
+            _FALLBACK_URL: [_ok_response(1, dim=3)],
+        }
+    r = _routing(monkeypatch, responses)
+
+    if batch:
+        out = emb.compute_embeddings_batch(
+            [{"content": "a", "tags": []}, {"content": "b", "tags": []}], "openai"
+        )
+        assert len(out) == 2 and all(len(v) == 3 for v in out)
+    else:
+        out = emb.compute_embedding("hello", None, [], "openai")
+        assert len(out) == 3
+
+    assert [base for base, _ in r.calls] == [_PRIMARY_URL, _FALLBACK_URL]
+    primary_kwargs = next(i.kwargs for i in r.instances if i.kwargs.get("base_url") == _PRIMARY_URL)
+    fallback_kwargs = next(i.kwargs for i in r.instances if i.kwargs.get("base_url") == _FALLBACK_URL)
+    assert primary_kwargs["timeout"] == emb._PRIMARY_FAILOVER_TIMEOUT_SECONDS
+    assert primary_kwargs["max_retries"] == 0
+    assert fallback_kwargs["timeout"] == 90.0
+    assert fallback_kwargs["max_retries"] == 1
+    assert emb.embedding_endpoint_status()["in_use"] == "fallback"
+
+
+def test_527_primary_4xx_does_not_fail_over(monkeypatch):
+    _set_primary_and_fallback(monkeypatch)
+
+    class BadRequest(Exception):
+        status_code = 400
+
+    r = _routing(monkeypatch, {_PRIMARY_URL: [BadRequest("bad input")]})
+    with pytest.raises(emb.EmbeddingProviderError, match="bad input"):
+        emb.compute_embedding("hello", None, [], "openai")
+    assert [base for base, _ in r.calls] == [_PRIMARY_URL]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_527_fallback_dimension_mismatch_is_refused(monkeypatch, strict):
+    _set_primary_and_fallback(monkeypatch)
+    if strict:
+        monkeypatch.setenv("MEMORA_EMBEDDING_STRICT", "1")
+    # First a successful primary call establishes the primary dimension (3).
+    responses = {
+        _PRIMARY_URL: [_ok_response(1, dim=3), ConnectionError("primary off")],
+        _FALLBACK_URL: [_ok_response(1, dim=4)],
+    }
+    _routing(monkeypatch, responses)
+    assert len(emb.compute_embedding("warms primary", None, [], "openai")) == 3
+    exc_type = emb.EmbeddingStrictError if strict else emb.EmbeddingProviderError
+    with pytest.raises(exc_type, match="fallback embedding dimension mismatch"):
+        emb.compute_embedding("needs fallback", None, [], "openai")
+
+
+def test_527_fallback_dimension_checked_against_stored_dimension(monkeypatch, tmp_path):
+    _set_primary_and_fallback(monkeypatch)
+    responses = {
+        _PRIMARY_URL: [ConnectionError("primary off")],
+        _FALLBACK_URL: [_ok_response(1, dim=4)],
+    }
+    _routing(monkeypatch, responses)
+    with pytest.raises(emb.EmbeddingProviderError, match="fallback embedding dimension mismatch"):
+        emb.compute_embedding("hello", None, [], "openai", expected_dim=3)
+
+    # The storage helper derives that stored dimension from the fingerprint.
+    import memora.storage as storage
+
+    conn = sqlite3.connect(str(tmp_path / "dims.db"))
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE memories_meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute(
+        "INSERT INTO memories_meta(key, value) VALUES ('embedding_model', ?)",
+        ("openai|text-embedding-3-small|dense:3",),
+    )
+    assert storage._stored_embedding_dim(conn) == 3
+    conn.execute(
+        "UPDATE memories_meta SET value = ? WHERE key = 'embedding_model'",
+        ("openai|other-model|dense:9",),
+    )
+    assert storage._stored_embedding_dim(conn) is None
+    conn.close()
+
+
+def test_527_cooldown_skips_primary_then_returns_after_expiry(monkeypatch):
+    _set_primary_and_fallback(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(emb, "_clock", lambda: now[0])
+    r = _routing(
+        monkeypatch,
+        {
+            _PRIMARY_URL: [ConnectionError("primary off"), _ok_response(1, dim=3)],
+            _FALLBACK_URL: [_ok_response(1, dim=3), _ok_response(1, dim=3)],
+        },
+    )
+    assert len(emb.compute_embedding("one", None, [], "openai")) == 3
+    assert [base for base, _ in r.calls] == [_PRIMARY_URL, _FALLBACK_URL]
+    assert emb.embedding_endpoint_status()["in_use"] == "fallback"
+
+    # Inside the cool-down the primary is not probed again.
+    now[0] += emb._FALLBACK_PRIMARY_COOLDOWN_SECONDS - 1
+    assert len(emb.compute_embedding("two", None, [], "openai")) == 3
+    assert [base for base, _ in r.calls] == [
+        _PRIMARY_URL, _FALLBACK_URL, _FALLBACK_URL
+    ]
+
+    # After the cool-down the primary is tried first again and recovers.
+    now[0] += 2
+    assert len(emb.compute_embedding("three", None, [], "openai")) == 3
+    assert [base for base, _ in r.calls] == [
+        _PRIMARY_URL, _FALLBACK_URL, _FALLBACK_URL, _PRIMARY_URL
+    ]
+    assert emb.embedding_endpoint_status()["in_use"] == "primary"
+
+
+@pytest.mark.parametrize(
+    "env_setup",
+    [
+        {"MEMORA_EMBEDDING_FALLBACK_BASE_URL": _FALLBACK_URL},
+        {"MEMORA_EMBEDDING_FALLBACK_API_KEY": "fallback-key"},
+        {"MEMORA_EMBEDDING_FALLBACK_API_KEY": "", "MEMORA_EMBEDDING_FALLBACK_BASE_URL": _FALLBACK_URL},
+        {"MEMORA_EMBEDDING_FALLBACK_API_KEY": "fallback-key", "MEMORA_EMBEDDING_FALLBACK_BASE_URL": ""},
+    ],
+)
+def test_527_partial_fallback_pair_rejected(fake_openai, monkeypatch, env_setup):
+    monkeypatch.setenv("MEMORA_EMBEDDING_API_KEY", "primary-key")
+    monkeypatch.setenv("MEMORA_EMBEDDING_BASE_URL", _PRIMARY_URL)
+    for k, v in env_setup.items():
+        monkeypatch.setenv(k, v)
+    with pytest.raises(emb.EmbeddingCredentialError, match="FALLBACK"):
+        emb.resolve_embedding_fallback_credentials()
+    with pytest.raises(emb.EmbeddingCredentialError, match="FALLBACK"):
+        emb.resolve_embedding_credentials()
+    with pytest.raises(emb.EmbeddingProviderError, match="incomplete embedding credentials"):
+        emb.compute_embedding("hello", None, [], "openai")
+    assert FakeOpenAI.instances == []
+
+
+def test_527_health_and_preflight_report_endpoint(monkeypatch):
+    _set_primary_and_fallback(monkeypatch)
+    monkeypatch.setattr(emb, "compute_embedding", lambda *a, **k: {"0": 1.0})
+    from memora import health
+    from memora import embedding_preflight as ep
+
+    status = emb.embedding_endpoint_status()
+    assert status["in_use"] == "primary"
+    assert status["primary_base_url"] == _PRIMARY_URL
+    assert status["fallback_configured"] is True
+    assert status["fallback_base_url"] == _FALLBACK_URL
+
+    live = health.liveness_payload()
+    assert live["embedding_endpoint"] == {"in_use": "primary", "fallback_configured": True}
+
+    report = ep.run("tfidf", registry={})
+    assert report["ok"] is True
+    assert report["embedding_endpoint"]["in_use"] == "primary"
+    assert report["embedding_endpoint"]["fallback_base_url"] == _FALLBACK_URL
