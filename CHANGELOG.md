@@ -12,7 +12,7 @@ The content was CONCATENATED rather than discarded: git tags exist for every
 version, but the GitHub releases page only carries 0.3.2 and 0.3.3, so the
 0.3.0 and 0.3.1 notes lived nowhere else. Add new releases at the top.
 
-## 0.5.7.19 — 2026-12-14
+## 0.5.7.19 — 2026-12-20
 
 - **Usage-aware retrieval, phase 1 (local only, Item 523).** `memory_get`, `memory_hybrid_search` (v1 and v2), `memory_semantic_search` and `multi_query_hybrid_search` now record a batched access increment for the memories they return, in a local-only `memories_access` table (not in `SYNC_TABLES`, so reads never enqueue an outbox row or write D1; D1 and read-only connections/sessions skip tracking). A tracking failure is logged and swallowed. Hybrid ranking (single and multi-query) applies a bounded multiplicative boost from `importance_score` of at most +10%, enough to break near-ties without overriding a clearly more relevant result.
 
