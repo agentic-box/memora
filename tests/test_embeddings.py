@@ -1558,8 +1558,8 @@ class _RoutingOpenAI:
     """Fake OpenAI module whose per-endpoint responses are queued by base_url."""
 
     def __init__(self, responses, calls):
-        self._responses = responses
-        self._calls = calls
+        self.responses = responses
+        self.calls = calls
 
     def install(self, monkeypatch):
         routing = self
