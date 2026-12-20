@@ -1775,3 +1775,346 @@ def test_527_health_and_preflight_report_endpoint(monkeypatch):
     assert report["ok"] is True
     assert report["embedding_endpoint"]["in_use"] == "primary"
     assert report["embedding_endpoint"]["fallback_base_url"] == _FALLBACK_URL
+
+
+# ---------------------------------------------------------------------------
+# Item 527 review round 4 — guard robustness, rebuild, cache and redaction
+# ---------------------------------------------------------------------------
+
+def _storage_store_with_dimensionless_stamp(tmp_path, monkeypatch):
+    from memora import storage
+    from memora.backends import LocalSQLiteBackend
+
+    backend = LocalSQLiteBackend(tmp_path / "store.db")
+    monkeypatch.setattr(storage, "STORAGE_BACKEND", backend)
+    monkeypatch.setattr(storage, "EMBEDDING_MODEL", "openai")
+    with storage.connect() as conn:
+        storage.add_memory(
+            conn,
+            content="seed memory",
+            metadata={},
+            tags=[],
+            embedding={str(i): 0.1 for i in range(3)},
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO memories_meta(key, value) VALUES ('embedding_model', ?)",
+            ("openai|text-embedding-3-small|dense",),
+        )
+        conn.commit()
+        memory_id = conn.execute("SELECT id FROM memories").fetchone()[0]
+    return storage, memory_id
+
+
+@pytest.mark.parametrize("operation", ["add", "update"])
+def test_527_dimensionless_stamp_guards_real_add_and_update(
+    monkeypatch, tmp_path, operation
+):
+    _set_primary_and_fallback(monkeypatch)
+    storage, memory_id = _storage_store_with_dimensionless_stamp(tmp_path, monkeypatch)
+    _routing(
+        monkeypatch,
+        {
+            _PRIMARY_URL: [ConnectionError("primary off")],
+            _FALLBACK_URL: [_ok_response(1, dim=4)],
+        },
+    )
+    with storage.connect() as conn:
+        with pytest.raises(emb.EmbeddingProviderError, match="dimension mismatch"):
+            if operation == "add":
+                storage.add_memory(
+                    conn, content="new memory", metadata={}, tags=[]
+                )
+            else:
+                storage.update_memory(conn, memory_id, content="changed content")
+        assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM memories_embeddings"
+        ).fetchone()[0] == 1
+        row = conn.execute("SELECT content FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        assert row[0] == "seed memory"
+
+
+def test_527_dimension_lookup_failure_does_not_disable_guard(monkeypatch):
+    _set_primary_and_fallback(monkeypatch)
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    monkeypatch.setattr(
+        emb,
+        "get_stored_embedding_model",
+        lambda _c: (_ for _ in ()).throw(RuntimeError("meta lookup failed")),
+    )
+    with pytest.raises(RuntimeError, match="embedding dimension lookup failed"):
+        emb.store_expected_embedding_dim(conn, "openai")
+    conn.close()
+
+
+def test_527_cold_fallback_dimension_guards_recovered_primary(monkeypatch):
+    _set_primary_and_fallback(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(emb, "_clock", lambda: now[0])
+    r = _routing(
+        monkeypatch,
+        {
+            _PRIMARY_URL: [ConnectionError("primary off"), _ok_response(1, dim=3)],
+            _FALLBACK_URL: [_ok_response(1, dim=4)],
+        },
+    )
+    assert len(emb.compute_embedding("cold fallback", None, [], "openai")) == 4
+    now[0] += emb._FALLBACK_PRIMARY_COOLDOWN_SECONDS + 1
+    with pytest.raises(emb.EmbeddingProviderError, match="primary embedding dimension mismatch"):
+        emb.compute_embedding("primary recovers", None, [], "openai")
+    assert [base for base, _ in r.calls] == [_PRIMARY_URL, _FALLBACK_URL, _PRIMARY_URL]
+
+
+def _rebuild_store(tmp_path, dim=3, stored=None, contents=("a", "b")):
+    conn = _meta_conn(tmp_path)
+    for idx, content in enumerate(contents, start=1):
+        conn.execute(
+            "INSERT INTO memories(id, content, metadata, tags) VALUES (?, ?, NULL, NULL)",
+            (idx, content),
+        )
+        conn.execute(
+            "INSERT INTO memories_embeddings(memory_id, embedding, representation, "
+            "dimension, encoding_source, writer_token) VALUES (?, ?, 'dense', ?, 'python', 'w')",
+            (idx, emb.embedding_to_json({str(i): 0.1 for i in range(dim)}), dim),
+        )
+    if stored is not None:
+        conn.execute(
+            "INSERT OR REPLACE INTO memories_meta(key, value) VALUES ('embedding_model', ?)",
+            (stored,),
+        )
+    conn.commit()
+    return conn
+
+
+def test_527_rebuild_refuses_unrecorded_dense_store_fallback_dimension(monkeypatch, tmp_path):
+    _set_primary_and_fallback(monkeypatch)
+    conn = _rebuild_store(tmp_path, dim=3, stored=None)
+    before = conn.execute(
+        "SELECT memory_id, embedding FROM memories_embeddings ORDER BY memory_id"
+    ).fetchall()
+    _routing(
+        monkeypatch,
+        {
+            _PRIMARY_URL: [ConnectionError("primary off")],
+            _FALLBACK_URL: [_ok_response(1, dim=4), _ok_response(1, dim=4)],
+        },
+    )
+    with pytest.raises(emb.EmbeddingProviderError, match="dimension mismatch"):
+        emb.rebuild_all_embeddings(conn, "openai")
+    after = conn.execute(
+        "SELECT memory_id, embedding FROM memories_embeddings ORDER BY memory_id"
+    ).fetchall()
+    assert [tuple(r) for r in after] == [tuple(r) for r in before]
+
+
+def test_527_rebuild_carries_dimension_across_outer_chunks(monkeypatch, tmp_path):
+    _set_primary_and_fallback(monkeypatch)
+    monkeypatch.setenv("MEMORA_REBUILD_CHUNK_SIZE", "1")
+    conn = _rebuild_store(
+        tmp_path, dim=4, stored="openai|old-model|dense:4", contents=("a", "b")
+    )
+    row2_before = conn.execute(
+        "SELECT embedding FROM memories_embeddings WHERE memory_id = 2"
+    ).fetchone()[0]
+    _routing(
+        monkeypatch,
+        {
+            _PRIMARY_URL: [ConnectionError("primary off")],
+            _FALLBACK_URL: [_ok_response(1, dim=3), _ok_response(1, dim=4)],
+        },
+    )
+    with pytest.raises(emb.EmbeddingProviderError, match="dimension mismatch"):
+        emb.rebuild_all_embeddings(conn, "openai")
+    row2_after = conn.execute(
+        "SELECT embedding FROM memories_embeddings WHERE memory_id = 2"
+    ).fetchone()[0]
+    assert row2_after == row2_before, "mismatched later chunk was written"
+    stored = emb.get_stored_embedding_model(conn)
+    assert stored == "openai|old-model|dense:4", "rejected rebuild stamped the model"
+
+
+def test_527_rebuild_does_not_read_model_per_chunk_without_fallback(monkeypatch, tmp_path):
+    monkeypatch.setenv("MEMORA_REBUILD_CHUNK_SIZE", "1")
+    conn = _rebuild_store(tmp_path, dim=3, stored=None, contents=("a", "b"))
+    real = emb.get_stored_embedding_model
+    calls = []
+    monkeypatch.setattr(
+        emb,
+        "get_stored_embedding_model",
+        lambda c: (calls.append(1), real(c))[1],
+    )
+    assert emb.rebuild_all_embeddings(conn, "tfidf") == 2
+    assert len(calls) == 1, f"expected one final model read, got {len(calls)}"
+
+
+def test_527_query_cache_separates_expected_dimension_and_fallback_identity(monkeypatch):
+    from memora import storage
+
+    _set_primary_and_fallback(monkeypatch)
+
+    def conn_with_dim(dim):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE memories_meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute(
+            "INSERT INTO memories_meta(key, value) VALUES ('embedding_model', ?)",
+            (f"openai|text-embedding-3-small|dense:{dim}",),
+        )
+        return conn
+
+    conn3, conn4 = conn_with_dim(3), conn_with_dim(4)
+    computed = []
+
+    def fake_compute(content, metadata, tags):
+        dim = storage._EMBEDDING_EXPECTED_DIM.get() or 2
+        computed.append(dim)
+        return {str(i): 0.1 for i in range(dim)}
+
+    monkeypatch.setattr(storage, "_compute_embedding", fake_compute)
+    with storage._embedding_expected_dim_scope(conn3):
+        v3 = storage._query_embedding("same query")
+    with storage._embedding_expected_dim_scope(conn4):
+        v4 = storage._query_embedding("same query")
+    assert len(v3) == 3 and len(v4) == 4
+    assert computed == [3, 4], "second store reused another store's dimension vector"
+
+    monkeypatch.setenv("MEMORA_EMBEDDING_FALLBACK_BASE_URL", "https://other-fallback.embed.example/v1")
+    with storage._embedding_expected_dim_scope(conn3):
+        v3b = storage._query_embedding("same query")
+    assert len(v3b) == 3 and computed == [3, 4, 3], "fallback identity did not invalidate cache"
+    conn3.close()
+    conn4.close()
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_527_url_secrets_redacted_in_status_preflight_and_errors(monkeypatch, strict):
+    primary_url = (
+        "https://sentinel-user:sentinel-pass@primary.embed.example/v1"
+        "?api_key=sentinel-query"
+    )
+    fallback_url = (
+        "https://sentinel-fuser:sentinel-fpass@fallback.embed.example/v1"
+        "?token=sentinel-fquery"
+    )
+    monkeypatch.setenv("MEMORA_EMBEDDING_API_KEY", "sentinel-primary-secret")
+    monkeypatch.setenv("MEMORA_EMBEDDING_BASE_URL", primary_url)
+    monkeypatch.setenv("MEMORA_EMBEDDING_FALLBACK_API_KEY", "sentinel-fallback-secret")
+    monkeypatch.setenv("MEMORA_EMBEDDING_FALLBACK_BASE_URL", fallback_url)
+    if strict:
+        monkeypatch.setenv("MEMORA_EMBEDDING_STRICT", "1")
+    _routing(
+        monkeypatch,
+        {
+            primary_url: [
+                RuntimeError(
+                    f"request to {primary_url} failed with key sentinel-primary-secret"
+                )
+            ]
+        },
+    )
+    sentinels = (
+        "sentinel-user",
+        "sentinel-pass",
+        "sentinel-query",
+        "sentinel-fuser",
+        "sentinel-fpass",
+        "sentinel-fquery",
+        "sentinel-primary-secret",
+        "sentinel-fallback-secret",
+    )
+    status = emb.embedding_endpoint_status()
+    status_json = json.dumps(status)
+    for secret in sentinels:
+        assert secret not in status_json
+    from memora import embedding_preflight as ep
+
+    report_json = json.dumps(ep.run("tfidf", registry={}))
+    for secret in sentinels:
+        assert secret not in report_json
+
+    exc_type = emb.EmbeddingStrictError if strict else emb.EmbeddingProviderError
+    with pytest.raises(exc_type) as ei:
+        emb.compute_embedding("hello", None, [], "openai")
+    for secret in sentinels:
+        assert secret not in str(ei.value)
+
+
+def test_527_failover_warning_redacts_url_and_key(monkeypatch, caplog):
+    primary_url = (
+        "https://sentinel-user:sentinel-pass@primary.embed.example/v1"
+        "?api_key=sentinel-query"
+    )
+    fallback_url = "https://fallback.embed.example/v1"
+    monkeypatch.setenv("MEMORA_EMBEDDING_API_KEY", "sentinel-primary-secret")
+    monkeypatch.setenv("MEMORA_EMBEDDING_BASE_URL", primary_url)
+    monkeypatch.setenv("MEMORA_EMBEDDING_FALLBACK_API_KEY", "sentinel-fallback-secret")
+    monkeypatch.setenv("MEMORA_EMBEDDING_FALLBACK_BASE_URL", fallback_url)
+    _routing(
+        monkeypatch,
+        {
+            primary_url: [
+                ConnectionError(
+                    f"cannot reach {primary_url} with sentinel-primary-secret"
+                )
+            ],
+            fallback_url: [_ok_response(1, dim=3)],
+        },
+    )
+    with caplog.at_level(logging.WARNING, logger="memora.embeddings"):
+        assert len(emb.compute_embedding("hello", None, [], "openai")) == 3
+    for secret in (
+        "sentinel-user",
+        "sentinel-pass",
+        "sentinel-query",
+        "sentinel-primary-secret",
+    ):
+        assert secret not in caplog.text
+
+
+def test_527_toggling_fallback_rebuilds_client_with_new_policy(monkeypatch):
+    monkeypatch.setenv("MEMORA_EMBEDDING_API_KEY", "primary-key")
+    monkeypatch.setenv("MEMORA_EMBEDDING_BASE_URL", _PRIMARY_URL)
+    mod = types.ModuleType("openai")
+    created = []
+
+    class Fake:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            created.append(self)
+
+    mod.OpenAI = Fake
+    monkeypatch.setitem(__import__("sys").modules, "openai", mod)
+    c_direct = emb._embedding_client(mod)
+    assert c_direct.kwargs["timeout"] == 90.0 and c_direct.kwargs["max_retries"] == 1
+    monkeypatch.setenv("MEMORA_EMBEDDING_FALLBACK_API_KEY", "fallback-key")
+    monkeypatch.setenv("MEMORA_EMBEDDING_FALLBACK_BASE_URL", _FALLBACK_URL)
+    c_failover = emb._embedding_client(mod)
+    assert c_failover is not c_direct
+    assert c_failover.kwargs["timeout"] == emb._PRIMARY_FAILOVER_TIMEOUT_SECONDS
+    assert c_failover.kwargs["max_retries"] == 0
+    monkeypatch.delenv("MEMORA_EMBEDDING_FALLBACK_API_KEY")
+    monkeypatch.delenv("MEMORA_EMBEDDING_FALLBACK_BASE_URL")
+    assert emb._embedding_client(mod) is c_direct
+
+
+def test_527_transport_classification_checks_4xx_chain_first_and_is_narrow():
+    class APIConnectionError(Exception):
+        pass
+
+    class BadStatus(Exception):
+        status_code = 400
+
+    try:
+        try:
+            raise BadStatus("bad request")
+        except BadStatus as cause:
+            raise APIConnectionError("outer transport-looking error") from cause
+    except APIConnectionError as wrapped:
+        assert emb._is_connection_or_timeout(wrapped) is False
+
+    assert emb._is_connection_or_timeout(PermissionError("local file denied")) is False
+    assert emb._is_connection_or_timeout(FileNotFoundError("local missing")) is False
+    assert emb._is_connection_or_timeout(ConnectionRefusedError("refused")) is True
+    assert emb._is_connection_or_timeout(TimeoutError("timed out")) is True
+    assert emb._is_connection_or_timeout(APIConnectionError("provider down")) is True

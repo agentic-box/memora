@@ -1952,29 +1952,11 @@ _EMBEDDING_EXPECTED_DIM: contextvars.ContextVar[Optional[int]] = contextvars.Con
 
 
 def _stored_embedding_dim(conn: sqlite3.Connection, model: Optional[str] = None) -> Optional[int]:
-    """Stored dense dimension for the current model, only read when a fallback
-    endpoint is configured (the ordinary path pays one env check)."""
-    if not (
-        os.getenv("MEMORA_EMBEDDING_FALLBACK_BASE_URL")
-        or os.getenv("MEMORA_EMBEDDING_FALLBACK_API_KEY")
-    ):
-        return None
-    try:
-        from . import embeddings as _emb
-        current_model = model or EMBEDDING_MODEL
-        stored = _emb.get_stored_embedding_model(conn)
-        dim = _emb.stored_embedding_dimension(stored, current_model)
-        if dim is not None:
-            return dim
-        if stored is None:
-            vec = _emb.sample_embedding_vector(conn)
-            if vec:
-                rep = _emb._vector_representation(vec)
-                if rep.startswith("dense:"):
-                    return int(rep.split(":", 1)[1])
-    except Exception:
-        return None
-    return None
+    """Stored dense dimension for the current model. Delegates to the shared
+    helper so dimensionless stamps sample existing dense rows and lookup
+    failures propagate rather than silently disabling the fallback guard."""
+    from . import embeddings as _emb
+    return _emb.store_expected_embedding_dim(conn, model or EMBEDDING_MODEL)
 
 
 @contextmanager
@@ -9709,21 +9691,29 @@ def _query_embedding(query: str) -> Dict[str, float]:
     """_compute_embedding(query, None, []) with a small process-local LRU.
 
     Keyed by the query text AND everything that selects the embedding
-    (backend, model, endpoint), so a config change never serves a vector from
-    another model. Empty results and failures are never cached.
+    (backend, model, primary/fallback endpoint identity, expected dimension),
+    so a config or store-dimension change never serves a vector from another
+    model/dimension. Empty results and failures are never cached.
     """
+    from .embeddings import embedding_cache_identity
+
+    expected_dim = _EMBEDDING_EXPECTED_DIM.get()
     key = (
         EMBEDDING_MODEL,
         os.getenv("OPENAI_EMBEDDING_MODEL", ""),
-        os.getenv("MEMORA_EMBEDDING_BASE_URL", "") or os.getenv("OPENAI_BASE_URL", ""),
+        *embedding_cache_identity(),
+        expected_dim,
         query,
     )
     with _query_embedding_lock:
         hit = _query_embedding_cache.get(key)
         if hit is not None:
-            _query_embedding_cache.move_to_end(key)
-            absorb_count("query_embedding_cache_hits")
-            return hit
+            if expected_dim is not None and len(hit) != expected_dim:
+                _query_embedding_cache.pop(key, None)
+            else:
+                _query_embedding_cache.move_to_end(key)
+                absorb_count("query_embedding_cache_hits")
+                return hit
     vector = _compute_embedding(query, None, [])
     if vector:
         with _query_embedding_lock:
