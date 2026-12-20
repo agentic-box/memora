@@ -2000,10 +2000,17 @@ def test_527_query_cache_separates_expected_dimension_and_fallback_identity(monk
     assert len(v3) == 3 and len(v4) == 4
     assert computed == [3, 4], "second store reused another store's dimension vector"
 
+    # Check fallback identity independently of the dimension revalidation:
+    # warm the same-dimension entry, change only the fallback URL, and require
+    # a miss (a cache key without fallback identity would reuse it).
+    storage._query_embedding_cache.clear()
+    with storage._embedding_expected_dim_scope(conn3):
+        v3a = storage._query_embedding("same query")
+    assert len(v3a) == 3 and computed == [3, 4, 3]
     monkeypatch.setenv("MEMORA_EMBEDDING_FALLBACK_BASE_URL", "https://other-fallback.embed.example/v1")
     with storage._embedding_expected_dim_scope(conn3):
         v3b = storage._query_embedding("same query")
-    assert len(v3b) == 3 and computed == [3, 4, 3], "fallback identity did not invalidate cache"
+    assert len(v3b) == 3 and computed == [3, 4, 3, 3], "fallback identity did not invalidate cache"
     conn3.close()
     conn4.close()
 
