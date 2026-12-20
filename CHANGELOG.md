@@ -14,6 +14,8 @@ version, but the GitHub releases page only carries 0.3.2 and 0.3.3, so the
 
 ## Unreleased
 
+## 0.5.7.21 — 2026-12-20
+
 - **Token estimates in read responses (Item 530).** `memory_get`, `memory_list`, `memory_list_compact`, `memory_semantic_search`, `memory_hybrid_search` and `memory_context` now report `estimated_tokens` per returned memory/hit/digest (estimated from the preview or full content actually returned) and a top-level `estimated_tokens` total for the returned payload. The heuristic is `ceil(len(text.encode("utf-8")) / 4)`, dependency-free with roughly 25-30% error on English prose and larger error (commonly 40-50%) on non-Latin scripts and emoji; it is a reporting signal only, computed at response time with no storage or schema change. Under an explicit `fields` projection the output is unchanged unless `estimated_tokens` is requested in `fields`; `memory_context` keeps its character budget unchanged.
 
 ## 0.5.7.20 — 2026-12-20
