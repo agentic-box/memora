@@ -1716,6 +1716,13 @@ def _sample_stored_dense_dimension(conn: sqlite3.Connection) -> Optional[int]:
     return None
 
 
+def _fallback_env_configured() -> bool:
+    return bool(
+        os.getenv("MEMORA_EMBEDDING_FALLBACK_BASE_URL")
+        or os.getenv("MEMORA_EMBEDDING_FALLBACK_API_KEY")
+    )
+
+
 def store_expected_embedding_dim(conn: sqlite3.Connection, current_model: str) -> Optional[int]:
     """Resolve the store's expected dense dimension for the fallback guard.
 
@@ -1723,10 +1730,7 @@ def store_expected_embedding_dim(conn: sqlite3.Connection, current_model: str) -
     ordinary path pays one env check. A lookup failure propagates instead of
     silently disabling the guard; only an actually empty/unstamped store
     returns None."""
-    if not (
-        os.getenv("MEMORA_EMBEDDING_FALLBACK_BASE_URL")
-        or os.getenv("MEMORA_EMBEDDING_FALLBACK_API_KEY")
-    ):
+    if not _fallback_env_configured():
         return None
     try:
         stored = get_stored_embedding_model(conn)
@@ -2107,6 +2111,7 @@ def rebuild_all_embeddings(conn: sqlite3.Connection, embedding_model: str) -> in
     # Resolve once (and avoid any model read when fallback is unset). A cold
     # fallback establishes the dimension used by every later outer chunk.
     expected_dim = store_expected_embedding_dim(conn, embedding_model)
+    fallback_configured = _fallback_env_configured()
     established_rep: Optional[str] = None
     for start in range(0, total, chunk_size):
         chunk = rows[start : start + chunk_size]
@@ -2125,7 +2130,7 @@ def rebuild_all_embeddings(conn: sqlite3.Connection, embedding_model: str) -> in
         # for every backend (raises EmbeddingStrictError, never substitutes
         # TF-IDF, under MEMORA_EMBEDDING_STRICT=1) — same contract this loop
         # relied on from compute_embedding() per row.
-        if expected_dim is None:
+        if expected_dim is None or not fallback_configured:
             vectors = compute_embeddings_batch(entries, embedding_model)
         else:
             vectors = compute_embeddings_batch(

@@ -6,6 +6,8 @@ env fixtures.
 """
 from __future__ import annotations
 
+import json
+import logging
 import math
 import sqlite3
 import threading
@@ -1897,7 +1899,7 @@ def test_527_rebuild_refuses_unrecorded_dense_store_fallback_dimension(monkeypat
         monkeypatch,
         {
             _PRIMARY_URL: [ConnectionError("primary off")],
-            _FALLBACK_URL: [_ok_response(1, dim=4), _ok_response(1, dim=4)],
+            _FALLBACK_URL: [_ok_response(2, dim=4)],
         },
     )
     with pytest.raises(emb.EmbeddingProviderError, match="dimension mismatch"):
